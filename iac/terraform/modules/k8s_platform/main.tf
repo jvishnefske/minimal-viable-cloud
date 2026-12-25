@@ -9,31 +9,37 @@ resource "null_resource" "istio_and_flux" {
 
   provisioner "local-exec" {
     interpreter = ["bash", "-euo", "pipefail", "-c"]
-    command = <<-EOT
-      SSH_OPTS="-i ${var.ssh_private_key_path} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR"
+    command     = <<-EOT
+      SSH_OPTS="-F /dev/null -i ${var.ssh_private_key_path} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR"
       PROXY="ssh $SSH_OPTS -p ${var.proxmox_ssh_port} -W %h:%p root@${var.proxmox_ssh_host}"
+      KUBECTL="${var.kubectl_cmd}"
 
-      ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} bash -s <<'REMOTE'
-        set -euxo pipefail
-        KUBECTL="${var.kubectl_cmd}"
+      # Apply CRDs first (wait for Established), then remaining resources cleanly with no blind `|| true`.
+      apply_split_manifest() {
+        local remote_yaml="$1"
+        local extra_flags="$2"
 
-        if [ "${var.enable_istio}" = "true" ]; then
-          curl -fsSL "${var.airgap_http_base}/manifests/istio-install.yaml" -o "$HOME/istio-install.yaml"
-          $KUBECTL apply --server-side --force-conflicts -f - < "$HOME/istio-install.yaml" || true
-          sleep 3
-          $KUBECTL apply --server-side --force-conflicts -f - < "$HOME/istio-install.yaml"
-          $KUBECTL -n istio-system wait --for=condition=Available deployment/istiod --timeout=4m
-          rm -f "$HOME/istio-install.yaml"
-        fi
+        ssh $SSH_OPTS -p ${var.proxmox_ssh_port} root@${var.proxmox_ssh_host} \
+          "python3 -c 'import sys,re; docs=re.split(r\"(?m)^---\\s*$\", open(sys.argv[1]).read()); print(\"\\n---\\n\".join(d for d in docs if re.search(r\"(?m)^kind:\\s*CustomResourceDefinition\\b\", d)))' $remote_yaml" \
+          | ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} "$KUBECTL apply $extra_flags -f -"
 
-        curl -fsSL "${var.airgap_http_base}/manifests/flux-install.yaml" -o "$HOME/flux-install.yaml"
-        $KUBECTL apply -f - < "$HOME/flux-install.yaml" || true
-        sleep 3
-        $KUBECTL apply -f - < "$HOME/flux-install.yaml"
-        rm -f "$HOME/flux-install.yaml"
-        $KUBECTL -n flux-system wait --for=condition=Available deployment/source-controller --timeout=4m
-        $KUBECTL -n flux-system wait --for=condition=Available deployment/kustomize-controller --timeout=4m
-      REMOTE
+        ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
+          "$KUBECTL wait --for=condition=Established crd --all --timeout=2m"
+
+        ssh $SSH_OPTS -p ${var.proxmox_ssh_port} root@${var.proxmox_ssh_host} \
+          "python3 -c 'import sys,re; docs=re.split(r\"(?m)^---\\s*$\", open(sys.argv[1]).read()); print(\"\\n---\\n\".join(d for d in docs if d.strip() and not re.search(r\"(?m)^kind:\\s*CustomResourceDefinition\\b\", d)))' $remote_yaml" \
+          | ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} "$KUBECTL apply $extra_flags -f -"
+      }
+
+      if [ "${var.enable_istio}" = "true" ]; then
+        apply_split_manifest /srv/airgap/manifests/istio-install.yaml "--server-side --force-conflicts"
+        ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
+          "$KUBECTL -n istio-system wait --for=condition=Available deployment/istiod --timeout=4m && for i in \$(seq 1 30); do $KUBECTL get mutatingwebhookconfiguration istio-sidecar-injector -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | grep -q '.' && break; sleep 2; done"
+      fi
+
+      apply_split_manifest /srv/airgap/manifests/flux-install.yaml ""
+      ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
+        "$KUBECTL -n flux-system wait --for=condition=Available deployment/source-controller deployment/kustomize-controller --timeout=4m"
     EOT
   }
 }

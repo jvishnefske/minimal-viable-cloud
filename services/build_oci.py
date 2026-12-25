@@ -126,17 +126,21 @@ def build_docker_archive(binaries: list[Path], out_tar: Path) -> Path:
             ti.mtime = 0
             otar.addfile(ti, io.BytesIO(payload))
 
-    print(f"Built OCI image archive {out_tar} ({out_tar.stat().st_size / (1024*1024):.1f} MiB) -> {IMAGE_REF}")
+    print(f"Built OCI image archive {out_tar} ({out_tar.stat().st_size / (1024 * 1024):.1f} MiB) -> {IMAGE_REF}")
     return out_tar
 
 
 def main() -> int:
     services_dir = Path(__file__).resolve().parent
     repo_root = services_dir.parent
-    out_tar = Path(sys.argv[1]) if len(sys.argv) > 1 else repo_root / ".cache" / "mvc-time-services.tar"
+    args = [a for a in sys.argv[1:] if a != "--regen-proto"]
+    regen_proto = "--regen-proto" in sys.argv[1:]
+    out_tar = Path(args[0]) if args else repo_root / ".cache" / "mvc-time-services.tar"
     out_bin = repo_root / ".cache" / "bin"
 
-    generate_proto(services_dir)
+    gen_files = list((services_dir / "gen").rglob("*.go"))
+    if regen_proto or not gen_files:
+        generate_proto(services_dir)
     binaries = build_binaries(services_dir, out_bin)
     build_docker_archive(binaries, out_tar)
     return 0

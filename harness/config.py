@@ -28,15 +28,9 @@ BUNDLE_MANIFEST_JSON = BUNDLE_DIR / "bundle-manifest.json"
 PVE_PASSWORD_FILE = OUTPUT_DIR / "proxmox_password.txt"
 
 # Upstream URLs (ONLY used by scripts/prepare_airgap_bundle.py — never during pytest!)
-DEBIAN_CLOUD_URL = (
-    "https://cloud.debian.org/images/cloud/bookworm/latest/"
-    "debian-12-genericcloud-amd64.qcow2"
-)
+DEBIAN_CLOUD_URL = "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2"
 FCOS_STREAM_URL = "https://builds.coreos.fedoraproject.org/streams/stable.json"
-UBUNTU_CORE_URL = (
-    "https://cdimage.ubuntu.com/ubuntu-core/24/dangerous-stable/current/"
-    "ubuntu-core-24-amd64.img.xz"
-)
+UBUNTU_CORE_URL = "https://cdimage.ubuntu.com/ubuntu-core/26/dangerous-stable/current/ubuntu-core-26-amd64.qcow2"
 K3S_RELEASE_API = "https://api.github.com/repos/k3s-io/k3s/releases/latest"
 K3S_INSTALL_SCRIPT_URL = "https://get.k3s.io"
 MICROK8S_SNAP_CHANNEL = "1.35-strict/stable"

@@ -109,6 +109,14 @@ def skopeo_pull_tar(image_ref: str, out_dir: Path) -> Path:
     return dest
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def prepare_k3s_airgap() -> dict[str, str]:
     BUNDLE_K3S_DIR.mkdir(parents=True, exist_ok=True)
     k3s_bin = BUNDLE_K3S_DIR / "k3s"
@@ -121,10 +129,15 @@ def prepare_k3s_airgap() -> dict[str, str]:
         log.info("Using cached k3s airgap bundle (%s)", ver)
         return {"version": ver}
 
-    log.info("Resolving latest k3s release from GitHub...")
-    rel = requests.get(K3S_RELEASE_API, timeout=30)
-    rel.raise_for_status()
-    tag = rel.json()["tag_name"]
+    pinned = os.environ.get("MVC_K3S_VERSION", "").strip()
+    if pinned:
+        tag = pinned
+        log.info("Using pinned k3s version from MVC_K3S_VERSION: %s", tag)
+    else:
+        log.info("Resolving latest k3s release from GitHub...")
+        rel = requests.get(K3S_RELEASE_API, timeout=30)
+        rel.raise_for_status()
+        tag = rel.json()["tag_name"]
     tag_enc = urllib.parse.quote(tag, safe="")
     base_url = f"https://github.com/k3s-io/k3s/releases/download/{tag_enc}"
 
@@ -251,9 +264,9 @@ def inspect_microk8s_snap(snap_path: Path) -> tuple[str | None, list[str]]:
                 "addons/core/addons/dns/coredns.yaml",
                 "upgrade-scripts/000-switch-to-calico/resources/calico.yaml",
             ],
-            check=False,
+            check=True,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
 
         images: set[str] = set()
@@ -272,6 +285,12 @@ def inspect_microk8s_snap(snap_path: Path) -> tuple[str | None, list[str]]:
                     images.add(m)
 
         sorted_images = sorted(images)
+        for required_tok in ("pause", "coredns", "calico"):
+            if not any(required_tok in img.lower() for img in sorted_images):
+                raise RuntimeError(
+                    f"MicroK8s snap {snap_path} missing expected '{required_tok}' image reference; "
+                    f"discovered={sorted_images}"
+                )
         log.info("Discovered MicroK8s required container images: %s", sorted_images)
         return base_snap, sorted_images
 
@@ -378,9 +397,11 @@ def prepare_terraform_providers() -> Path:
         src_root = Path(src_env) / "libexec" / "terraform-providers" / "registry.terraform.io"
         if src_root.exists():
             if BUNDLE_TF_PLUGINS_DIR.exists():
+                subprocess.run(["chmod", "-R", "u+w", str(BUNDLE_TF_PLUGINS_DIR)], check=False)
                 shutil.rmtree(BUNDLE_TF_PLUGINS_DIR)
             for reg_host in ("registry.terraform.io", "registry.opentofu.org"):
                 shutil.copytree(src_root, BUNDLE_TF_PLUGINS_DIR / reg_host, symlinks=False)
+            subprocess.run(["chmod", "-R", "u+w", str(BUNDLE_TF_PLUGINS_DIR)], check=False)
             log.info("Mirrored Terraform/OpenTofu providers from Nix store into %s", BUNDLE_TF_PLUGINS_DIR)
             return BUNDLE_TF_PLUGINS_DIR
 
@@ -445,8 +466,8 @@ def main() -> int:
     mk8s_snap, _, mk8s_meta = download_snap_with_assertions("microk8s", MICROK8S_SNAP_CHANNEL, BUNDLE_SNAPS_DIR)
     base_snap, mk8s_images = inspect_microk8s_snap(mk8s_snap)
     snap_order: list[str] = []
-    # core24 is already seeded on Ubuntu Core 24; bundle any other base snap (e.g. core20/core22)
-    if base_snap and base_snap != "core24":
+    # core26 is already seeded on Ubuntu Core 26; bundle any other base snap (e.g. core22)
+    if base_snap and base_snap != "core26":
         download_snap_with_assertions(base_snap, "latest/stable", BUNDLE_SNAPS_DIR)
         snap_order.append(base_snap)
     snap_order.append("microk8s")
@@ -461,8 +482,19 @@ def main() -> int:
         oci_files.append(tar_path.name)
 
     # 8. Static CNCF OCI registry binary (for gitless Flux OCIRepository) & Terraform providers
-    prepare_oci_registry_binary()
+    reg_bin = prepare_oci_registry_binary()
     prepare_terraform_providers()
+
+    checksums = {
+        "k3s/k3s": _sha256_file(BUNDLE_K3S_DIR / "k3s"),
+        "k3s/k3s-install.sh": _sha256_file(BUNDLE_K3S_DIR / "k3s-install.sh"),
+        "k3s/k3s-airgap-images-amd64.tar.zst": _sha256_file(BUNDLE_K3S_DIR / "k3s-airgap-images-amd64.tar.zst"),
+        "bin/registry": _sha256_file(reg_bin),
+        "manifests/flux-install.yaml": _sha256_file(BUNDLE_MANIFESTS_DIR / "flux-install.yaml"),
+        "manifests/istio-install.yaml": _sha256_file(BUNDLE_MANIFESTS_DIR / "istio-install.yaml"),
+    }
+    for name in sorted(set(oci_files)):
+        checksums[f"oci-images/{name}"] = _sha256_file(BUNDLE_OCI_DIR / name)
 
     manifest = {
         "bundle_dir": str(BUNDLE_DIR),
@@ -474,10 +506,11 @@ def main() -> int:
         "vm_images": [
             "pve-base.qcow2",
             "fedora-coreos-qemu.qcow2",
-            "ubuntu-core-24-amd64.img",
+            "ubuntu-core-26-amd64.qcow2",
         ],
         "registry_bin": "bin/registry",
         "terraform_plugins_dir": "terraform-plugins",
+        "sha256": checksums,
     }
     BUNDLE_MANIFEST_JSON.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     log.info("Airgap bundle ready in %s!", BUNDLE_DIR)

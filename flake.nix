@@ -11,6 +11,7 @@
       pkgs = import nixpkgs { inherit system; };
       pythonEnv = pkgs.python3.withPackages (ps: with ps; [
         pytest
+        pytest-cov
         requests
         pyyaml
         playwright
@@ -27,6 +28,7 @@
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [
           pythonEnv
+          ruff
           qemu
           go
           protobuf

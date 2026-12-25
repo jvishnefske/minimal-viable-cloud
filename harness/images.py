@@ -59,7 +59,7 @@ def load_airgap_manifest() -> dict[str, Any]:
     required_paths = [
         BUNDLE_VM_DIR / "pve-base.qcow2",
         BUNDLE_VM_DIR / "fedora-coreos-qemu.qcow2",
-        BUNDLE_VM_DIR / "ubuntu-core-24-amd64.img",
+        BUNDLE_VM_DIR / "ubuntu-core-26-amd64.qcow2",
         BUNDLE_K3S_DIR / "k3s",
         BUNDLE_K3S_DIR / "k3s-install.sh",
         BUNDLE_K3S_DIR / "k3s-airgap-images-amd64.tar.zst",
@@ -157,18 +157,11 @@ def ensure_fedora_coreos_image(out_dir: Path | None = None) -> Path:
 
 def ensure_ubuntu_core_image(out_dir: Path | None = None) -> Path:
     target_dir = out_dir or BUNDLE_VM_DIR
-    dest = target_dir / "ubuntu-core-24-amd64.img"
+    dest = target_dir / "ubuntu-core-26-amd64.qcow2"
     if dest.exists() and dest.stat().st_size > 0:
-        log.info("Using cached Ubuntu Core 24 image %s", dest)
+        log.info("Using cached Ubuntu Core 26 image %s", dest)
         return dest
-
-    xz_path = download_file(UBUNTU_CORE_URL, CACHE_DIR / "ubuntu-core-24-amd64.img.xz")
-    tmp = dest.with_suffix(".img.part")
-    log.info("Decompressing %s -> %s", xz_path.name, dest)
-    with tmp.open("wb") as out_f:
-        subprocess.run(["xz", "-dc", str(xz_path)], stdout=out_f, check=True)
-    tmp.rename(dest)
-    return dest
+    return download_file(UBUNTU_CORE_URL, dest)
 
 
 def create_nocloud_iso(
@@ -210,10 +203,14 @@ def _ssh_cmd(port: int, key_path: Path, cmd: str, timeout: int = 300) -> subproc
     return subprocess.run(
         [
             "ssh",
+            "-F",
+            "/dev/null",
             "-i",
             str(key_path),
             "-p",
             str(port),
+            "-o",
+            "IdentitiesOnly=yes",
             "-o",
             "StrictHostKeyChecking=no",
             "-o",
@@ -421,7 +418,7 @@ def ensure_pve_base_image(
             bind-interfaces
             dhcp-range=10.20.0.50,10.20.0.150,12h
             dhcp-option=option:router,{PVE_BRIDGE_IP}
-            dhcp-option=option:dns-server,10.0.2.3,1.1.1.1
+            dhcp-option=option:dns-server,{PVE_BRIDGE_IP}
             dhcp-host=52:54:00:12:34:10,10.20.0.10,fcos-node
             dhcp-host=52:54:00:12:34:20,10.20.0.20,ucore-node
             EOF

@@ -7,7 +7,7 @@ locals {
   })
   meta_data       = "instance-id: ucore-${var.vm_id}\nlocal-hostname: ${var.vm_name}\n"
   cloud_init_hash = sha256("${local.user_data}\n---\n${local.meta_data}")
-  iso_local_path  = "${path.root}/.generated/ucore-${var.vm_id}-cidata.iso"
+  iso_local_path  = "${var.work_dir}/ucore-${var.vm_id}-cidata.iso"
 }
 
 resource "terraform_data" "cloud_init_hash" {
@@ -15,12 +15,12 @@ resource "terraform_data" "cloud_init_hash" {
 }
 
 resource "local_file" "user_data" {
-  filename = "${path.root}/.generated/ucore-${var.vm_id}/user-data"
+  filename = "${var.work_dir}/ucore-${var.vm_id}/user-data"
   content  = local.user_data
 }
 
 resource "local_file" "meta_data" {
-  filename = "${path.root}/.generated/ucore-${var.vm_id}/meta-data"
+  filename = "${var.work_dir}/ucore-${var.vm_id}/meta-data"
   content  = local.meta_data
 }
 
@@ -90,7 +90,7 @@ resource "proxmox_virtual_environment_vm" "node" {
   disk {
     datastore_id = var.ceph_storage_id
     interface    = "scsi0"
-    import_from  = "local:import/ubuntu-core-24.raw"
+    import_from  = "local:import/ubuntu-core-26.qcow2"
     size         = 24
     file_format  = "raw"
   }
@@ -128,8 +128,8 @@ resource "null_resource" "microk8s_bootstrap" {
 
   provisioner "local-exec" {
     interpreter = ["bash", "-euo", "pipefail", "-c"]
-    command = <<-EOT
-      SSH_OPTS="-i ${var.ssh_private_key_path} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR"
+    command     = <<-EOT
+      SSH_OPTS="-F /dev/null -i ${var.ssh_private_key_path} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR"
       PROXY="ssh $SSH_OPTS -p ${var.proxmox_ssh_port} -W %h:%p root@${var.proxmox_ssh_host}"
 
       echo "Waiting for SSH ${local.ssh_user}@${var.vm_ip} (Ubuntu Core install + first boot)..."
@@ -140,30 +140,39 @@ resource "null_resource" "microk8s_bootstrap" {
         sleep 4
       done
 
-      ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${var.vm_ip} bash -s <<'REMOTE'
-        set -euxo pipefail
-        grep -q "Ubuntu Core" /etc/os-release
-        sudo snap wait system seed.loaded
+      ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${var.vm_ip} \
+        "grep -q 'Ubuntu Core' /etc/os-release && sudo snap wait system seed.loaded"
 
-        for snap_name in ${join(" ", var.snap_install_order)}; do
-          curl -fsSL "${var.airgap_http_base}/snaps/$snap_name.assert" -o "/home/${local.ssh_user}/$snap_name.assert"
-          curl -fsSL "${var.airgap_http_base}/snaps/$snap_name.snap" -o "/home/${local.ssh_user}/$snap_name.snap"
-          sudo snap ack "/home/${local.ssh_user}/$snap_name.assert"
-          sudo snap install "/home/${local.ssh_user}/$snap_name.snap"
-          rm -f "/home/${local.ssh_user}/$snap_name.snap" "/home/${local.ssh_user}/$snap_name.assert"
-        done
+      # Stream snaps + signed assertions over SSH from Proxmox (Ubuntu Core ships no curl)
+      for snap_name in ${join(" ", var.snap_install_order)}; do
+        echo "Installing airgapped snap $snap_name on Ubuntu Core..."
+        ssh $SSH_OPTS -p ${var.proxmox_ssh_port} root@${var.proxmox_ssh_host} "cat /srv/airgap/snaps/$snap_name.assert" \
+          | ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${var.vm_ip} "cat > /home/${local.ssh_user}/$snap_name.assert"
+        ssh $SSH_OPTS -p ${var.proxmox_ssh_port} root@${var.proxmox_ssh_host} "cat /srv/airgap/snaps/$snap_name.snap" \
+          | ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${var.vm_ip} "cat > /home/${local.ssh_user}/$snap_name.snap"
+        ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${var.vm_ip} \
+          "sudo snap ack /home/${local.ssh_user}/$snap_name.assert && sudo snap install /home/${local.ssh_user}/$snap_name.snap && rm -f /home/${local.ssh_user}/$snap_name.snap /home/${local.ssh_user}/$snap_name.assert"
+      done
 
+      ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${var.vm_ip} bash -s <<'WAITCTR'
+        set -euo pipefail
         for i in $(seq 1 60); do
           if sudo microk8s ctr version >/dev/null 2>&1; then
-            break
+            exit 0
           fi
           sleep 3
         done
+        exit 1
+      WAITCTR
 
-        for img in ${join(" ", var.oci_images)}; do
-          curl -fsSL "${var.airgap_http_base}/oci-images/$img" | sudo microk8s ctr image import -
-        done
+      for img in ${join(" ", var.oci_images)}; do
+        echo "Importing airgapped OCI image $img into MicroK8s..."
+        ssh $SSH_OPTS -p ${var.proxmox_ssh_port} root@${var.proxmox_ssh_host} "cat /srv/airgap/oci-images/$img" \
+          | ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${var.vm_ip} "sudo microk8s ctr image import -"
+      done
 
+      ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${var.vm_ip} bash -s <<'REMOTE'
+        set -euxo pipefail
         sudo microk8s status --wait-ready --timeout 240
         sudo microk8s enable dns:10.20.0.1
 

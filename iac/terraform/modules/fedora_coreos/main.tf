@@ -99,8 +99,8 @@ resource "null_resource" "k3s_bootstrap" {
 
   provisioner "local-exec" {
     interpreter = ["bash", "-euo", "pipefail", "-c"]
-    command = <<-EOT
-      SSH_OPTS="-i ${var.ssh_private_key_path} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR"
+    command     = <<-EOT
+      SSH_OPTS="-F /dev/null -i ${var.ssh_private_key_path} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR"
       PROXY="ssh $SSH_OPTS -p ${var.proxmox_ssh_port} -W %h:%p root@${var.proxmox_ssh_host}"
 
       echo "Waiting for SSH ${local.ssh_user}@${var.vm_ip} ..."

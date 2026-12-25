@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-validate-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@v14
+
+      - name: Ruff lint & format check
+        run: |
+          nix develop --command ruff check .
+          nix develop --command ruff format --check .
+
+      - name: OpenTofu format & validate
+        run: |
+          nix develop --command tofu fmt -check -recursive iac/terraform
+          nix develop --command bash -c '
+            set -euo pipefail
+            tmp=$(mktemp -d)
+            cp -r iac "$tmp/iac"
+            cd "$tmp/iac/terraform"
+            tofu init -backend=false -input=false
+            tofu validate
+          '
+
+      - name: Go vet & build
+        run: |
+          nix develop --command bash -c '
+            set -euo pipefail
+            cd services
+            go vet ./...
+            go build ./...
+          '
+
+      - name: Unit tests with coverage floor
+        run: |
+          nix develop --command pytest -m unit \
+            --cov=scripts.compare_os_sloc \
+            --cov-report=term-missing \
+            --cov-fail-under=80

@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import atexit
+import ctypes
 import logging
 import os
 import secrets
-import shutil
+import signal
 import socket
 import string
 import subprocess
-import tempfile
 import textwrap
 import time
 from pathlib import Path
@@ -21,9 +22,7 @@ import urllib3
 from harness.config import (
     AIRGAP_RESTRICT_NET,
     BUNDLE_BIN_DIR,
-    BUNDLE_K3S_DIR,
     BUNDLE_OCI_DIR,
-    BUNDLE_SNAPS_DIR,
     BUNDLE_SSH_DIR,
     BUNDLE_VM_DIR,
     CEPH_POOL_NAME,
@@ -44,23 +43,25 @@ from harness.images import ensure_ssh_keypair, load_airgap_manifest, pick_free_p
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 log = logging.getLogger(__name__)
 
-# Serves BOTH Git smart-HTTP repos (/srv/git/*) AND airgapped static artifacts (/airgap/* -> /srv/airgap/*)
-GIT_AND_AIRGAP_HTTP_SERVER_SCRIPT = textwrap.dedent(
+# Serves airgapped static artifacts (/airgap/* -> /srv/airgap/*) to nested VMs on vmbr0.
+AIRGAP_HTTP_SERVER_SCRIPT = textwrap.dedent(
     """\
     #!/usr/bin/env python3
     import http.server
     import os
     import shutil
     import socketserver
-    import subprocess
     import urllib.parse
 
-    GIT_ROOT = "/srv/git"
     AIRGAP_ROOT = "/srv/airgap"
-    GIT_BACKEND = "/usr/lib/git-core/git-http-backend"
 
-    class CombinedHandler(http.server.BaseHTTPRequestHandler):
-        def _serve_airgap_file(self, rel_path: str):
+    class AirgapHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            if not parsed.path.startswith("/airgap/"):
+                self.send_error(404, "Not found")
+                return
+            rel_path = parsed.path[len("/airgap/"):]
             norm = os.path.normpath("/" + rel_path).lstrip("/")
             full_path = os.path.join(AIRGAP_ROOT, norm)
             if not os.path.isfile(full_path):
@@ -74,55 +75,6 @@ GIT_AND_AIRGAP_HTTP_SERVER_SCRIPT = textwrap.dedent(
             with open(full_path, "rb") as f:
                 shutil.copyfileobj(f, self.wfile, length=1024 * 1024)
 
-        def _handle_git(self):
-            parsed = urllib.parse.urlsplit(self.path)
-            content_len = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(content_len) if content_len > 0 else b""
-
-            env = os.environ.copy()
-            env.update({
-                "GIT_PROJECT_ROOT": GIT_ROOT,
-                "GIT_HTTP_EXPORT_ALL": "1",
-                "REQUEST_METHOD": self.command,
-                "PATH_INFO": parsed.path,
-                "QUERY_STRING": parsed.query,
-                "CONTENT_TYPE": self.headers.get("Content-Type", ""),
-                "CONTENT_LENGTH": str(len(body)),
-                "REMOTE_ADDR": self.client_address[0],
-                "SERVER_PROTOCOL": self.protocol_version,
-            })
-            proc = subprocess.run([GIT_BACKEND], input=body, capture_output=True, env=env)
-            raw = proc.stdout
-            sep = b"\\r\\n\\r\\n" if b"\\r\\n\\r\\n" in raw else b"\\n\\n"
-            header_blob, _, payload = raw.partition(sep)
-            status = 200
-            headers = []
-            for line in header_blob.decode("iso-8859-1").splitlines():
-                if ":" not in line:
-                    continue
-                k, v = line.split(":", 1)
-                v = v.strip()
-                if k.lower() == "status":
-                    status = int(v.split()[0])
-                else:
-                    headers.append((k.strip(), v))
-            self.send_response(status)
-            for k, v in headers:
-                self.send_header(k, v)
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-        def do_GET(self):
-            parsed = urllib.parse.urlsplit(self.path)
-            if parsed.path.startswith("/airgap/"):
-                self._serve_airgap_file(parsed.path[len("/airgap/"):])
-            else:
-                self._handle_git()
-
-        def do_POST(self):
-            self._handle_git()
-
         def log_message(self, fmt, *args):
             pass
 
@@ -130,7 +82,7 @@ GIT_AND_AIRGAP_HTTP_SERVER_SCRIPT = textwrap.dedent(
         allow_reuse_address = True
 
     if __name__ == "__main__":
-        with ThreadedTCPServer(("0.0.0.0", int(os.environ.get("GIT_PORT", "8090"))), CombinedHandler) as srv:
+        with ThreadedTCPServer(("0.0.0.0", int(os.environ.get("AIRGAP_PORT", "8090"))), AirgapHandler) as srv:
             srv.serve_forever()
     """
 )
@@ -141,6 +93,38 @@ def _generate_random_password(length: int = 24) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
+def _write_secret_file(path: Path, secret_text: str) -> None:
+    """Atomically create/overwrite a secret file with 0o600 permissions from creation."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, (secret_text + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _set_pdeathsig_sigterm() -> None:
+    """Ask Linux kernel to SIGTERM child QEMU process if parent pytest process dies."""
+    pr_set_pdeathsig = 1
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.prctl(pr_set_pdeathsig, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def _terminate_proc(proc: subprocess.Popen[Any] | None, *, timeout: int = 10) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
 class ProxmoxHarness:
     """Manages an airgapped nested-KVM Proxmox VE instance with Ceph storage."""
 
@@ -149,7 +133,6 @@ class ProxmoxHarness:
         self.session_dir.mkdir(parents=True, exist_ok=True)
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-        # Validate complete single-folder airgap bundle before booting anything
         self.bundle_manifest = load_airgap_manifest()
         self.ssh_key_path, self.ssh_pubkey = ensure_ssh_keypair(BUNDLE_SSH_DIR)
         self.ssh_port = pick_free_port()
@@ -157,11 +140,11 @@ class ProxmoxHarness:
         self.password_file = PVE_PASSWORD_FILE
         self.password: str = ""
         self.api_ticket: str = ""
-        self.api_csrf: str = ""
 
         self._qemu_proc: subprocess.Popen[bytes] | None = None
         self._port_forwards: list[subprocess.Popen[bytes]] = []
         self._uploaded_files: set[str] = set()
+        atexit.register(self._atexit_cleanup)
 
     @property
     def api_base(self) -> str:
@@ -174,6 +157,13 @@ class ProxmoxHarness:
     @property
     def oci_registry_addr(self) -> str:
         return f"{PVE_BRIDGE_IP}:{PVE_OCI_REGISTRY_PORT}"
+
+    def _atexit_cleanup(self) -> None:
+        for pf in list(self._port_forwards):
+            _terminate_proc(pf, timeout=3)
+        self._port_forwards.clear()
+        _terminate_proc(self._qemu_proc, timeout=5)
+        self._qemu_proc = None
 
     def start(self) -> None:
         base_qcow2 = BUNDLE_VM_DIR / "pve-base.qcow2"
@@ -222,7 +212,7 @@ class ProxmoxHarness:
             PVE_RAM_MB,
             PVE_CPUS,
         )
-        self._qemu_proc = subprocess.Popen(qemu_cmd)
+        self._qemu_proc = subprocess.Popen(qemu_cmd, preexec_fn=_set_pdeathsig_sigterm)
 
         self._wait_pve_ssh(timeout_s=240)
         self._wait_pve_services(timeout_s=180)
@@ -232,13 +222,8 @@ class ProxmoxHarness:
         self._configure_ceph()
 
     def stop(self) -> None:
-        for pf in self._port_forwards:
-            if pf.poll() is None:
-                pf.terminate()
-                try:
-                    pf.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pf.kill()
+        for pf in list(self._port_forwards):
+            _terminate_proc(pf, timeout=5)
         self._port_forwards.clear()
 
         if self._qemu_proc is not None and self._qemu_proc.poll() is None:
@@ -247,21 +232,20 @@ class ProxmoxHarness:
                 self.pve_ssh("nohup sh -c 'sleep 1; poweroff' >/dev/null 2>&1 &", check=False, timeout=10)
                 self._qemu_proc.wait(timeout=45)
             except Exception:
-                self._qemu_proc.terminate()
-                try:
-                    self._qemu_proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    self._qemu_proc.kill()
+                _terminate_proc(self._qemu_proc, timeout=15)
         self._qemu_proc = None
-        # Clean up large disposable overlay disks from session dir
         for disk in (self.session_dir / "pve-session.qcow2", self.session_dir / "ceph-osd1.qcow2"):
             if disk.exists():
                 disk.unlink()
 
     def _ssh_base_args(self) -> list[str]:
         return [
+            "-F",
+            "/dev/null",
             "-i",
             str(self.ssh_key_path),
+            "-o",
+            "IdentitiesOnly=yes",
             "-o",
             "StrictHostKeyChecking=no",
             "-o",
@@ -283,8 +267,7 @@ class ProxmoxHarness:
         )
         if check and res.returncode != 0:
             raise RuntimeError(
-                f"Proxmox SSH command failed (rc={res.returncode}): {cmd}\n"
-                f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+                f"Proxmox SSH command failed (rc={res.returncode}): {cmd}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
             )
         return res
 
@@ -308,8 +291,8 @@ class ProxmoxHarness:
 
     def _proxy_jump_arg(self) -> str:
         return (
-            f"ssh -i {self.ssh_key_path} -p {self.ssh_port} "
-            f"-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "
+            f"ssh -F /dev/null -i {self.ssh_key_path} -p {self.ssh_port} "
+            f"-o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "
             f"-W %h:%p root@127.0.0.1"
         )
 
@@ -342,20 +325,6 @@ class ProxmoxHarness:
             )
         return res
 
-    def guest_scp(self, guest_ip: str, user: str, local_path: Path, remote_path: str) -> None:
-        log.info("Copying %s -> %s@%s:%s", local_path.name, user, guest_ip, remote_path)
-        subprocess.run(
-            [
-                "scp",
-                *self._ssh_base_args(),
-                "-o",
-                f"ProxyCommand={self._proxy_jump_arg()}",
-                str(local_path),
-                f"{user}@{guest_ip}:{remote_path}",
-            ],
-            check=True,
-        )
-
     def start_port_forward(self, target_host: str, target_port: int) -> tuple[int, subprocess.Popen[bytes]]:
         local_port = pick_free_port()
         proc = subprocess.Popen(
@@ -379,23 +348,23 @@ class ProxmoxHarness:
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                self.stop_port_forward(proc)
                 raise RuntimeError(f"SSH port forward failed: {err}")
             try:
                 with socket.create_connection(("127.0.0.1", local_port), timeout=1):
                     return local_port, proc
             except OSError:
                 time.sleep(0.3)
-        return local_port, proc
+
+        self.stop_port_forward(proc)
+        raise TimeoutError(
+            f"Timed out waiting for SSH port forward 127.0.0.1:{local_port} -> {target_host}:{target_port}"
+        )
 
     def stop_port_forward(self, proc: subprocess.Popen[bytes]) -> None:
         if proc in self._port_forwards:
             self._port_forwards.remove(proc)
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        _terminate_proc(proc, timeout=5)
 
     def _wait_pve_ssh(self, timeout_s: int = 240) -> None:
         deadline = time.monotonic() + timeout_s
@@ -415,21 +384,23 @@ class ProxmoxHarness:
         log.info("Waiting for Proxmox VE services (pve-cluster, pvedaemon, pveproxy)...")
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            r = self.pve_ssh(
-                "systemctl is-active pve-cluster pvedaemon pveproxy && ss -tln | grep -q ':8006'",
-                check=False,
-                timeout=15,
-            )
-            if r.returncode == 0:
-                log.info("Proxmox VE services are active.")
-                return
+            try:
+                r = self.pve_ssh(
+                    "systemctl is-active pve-cluster pvedaemon pveproxy && ss -tln | grep -q ':8006'",
+                    check=False,
+                    timeout=15,
+                )
+                if r.returncode == 0:
+                    log.info("Proxmox VE services are active.")
+                    return
+            except subprocess.TimeoutExpired:
+                pass
             time.sleep(3)
         raise TimeoutError("Timed out waiting for Proxmox VE services to become active")
 
     def _configure_random_password_and_auth(self) -> None:
         self.password = _generate_random_password(24)
-        self.password_file.write_text(self.password + "\n", encoding="utf-8")
-        os.chmod(self.password_file, 0o600)
+        _write_secret_file(self.password_file, self.password)
         log.info("Saved random Proxmox PVE root password to %s", self.password_file)
 
         saved_password = self.password_file.read_text(encoding="utf-8").strip()
@@ -457,14 +428,13 @@ class ProxmoxHarness:
                 resp.raise_for_status()
                 data = resp.json()["data"]
                 self.api_ticket = data["ticket"]
-                self.api_csrf = data["CSRFPreventionToken"]
                 ver = self.api_get("/version")
                 log.info(
                     "Authenticated to Proxmox VE API with random password (PVE %s)",
                     ver.get("version", "unknown"),
                 )
                 return
-            except Exception as exc:
+            except (requests.RequestException, ValueError, KeyError) as exc:
                 last_err = exc
                 time.sleep(2)
         raise RuntimeError(f"Failed to authenticate to Proxmox VE API: {last_err}")
@@ -480,51 +450,69 @@ class ProxmoxHarness:
         return resp.json()["data"]
 
     def _configure_networking_and_http_server(self) -> None:
-        log.info("Configuring vmbr0 DHCP (dnsmasq) and local Git + Airgap HTTP server on Proxmox...")
-        http_script_local = self.session_dir / "mvc-git-http.py"
-        http_script_local.write_text(GIT_AND_AIRGAP_HTTP_SERVER_SCRIPT, encoding="utf-8")
-        self.pve_scp(http_script_local, "/usr/local/bin/mvc-git-http.py")
+        log.info("Configuring vmbr0 DHCP (dnsmasq) and local Airgap HTTP server on Proxmox...")
+        http_script_local = self.session_dir / "mvc-airgap-http.py"
+        http_script_local.write_text(AIRGAP_HTTP_SERVER_SCRIPT, encoding="utf-8")
+        self.pve_scp(http_script_local, "/usr/local/bin/mvc-airgap-http.py")
+
+        nat_block = ""
+        if not AIRGAP_RESTRICT_NET:
+            nat_block = textwrap.dedent(
+                f"""\
+                UPLINK=$(ip route show default | awk '{{print $5; exit}}' || true)
+                if [ -n "$UPLINK" ]; then
+                  iptables -t nat -C POSTROUTING -s {PVE_SUBNET} -o "$UPLINK" -j MASQUERADE 2>/dev/null || \
+                    iptables -t nat -A POSTROUTING -s {PVE_SUBNET} -o "$UPLINK" -j MASQUERADE
+                  iptables -C FORWARD -i {PVE_BRIDGE} -o "$UPLINK" -j ACCEPT 2>/dev/null || \
+                    iptables -A FORWARD -i {PVE_BRIDGE} -o "$UPLINK" -j ACCEPT
+                  iptables -C FORWARD -i "$UPLINK" -o {PVE_BRIDGE} -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+                    iptables -A FORWARD -i "$UPLINK" -o {PVE_BRIDGE} -m state --state RELATED,ESTABLISHED -j ACCEPT
+                fi
+                """
+            )
 
         setup_net = textwrap.dedent(
             f"""\
             set -euxo pipefail
             sysctl -w net.ipv4.ip_forward=1
-            UPLINK=$(ip route show default | awk '{{print $5; exit}}' || true)
 
             ip link show {PVE_BRIDGE} >/dev/null 2>&1 || ip link add name {PVE_BRIDGE} type bridge
             ip addr show dev {PVE_BRIDGE} | grep -q '{PVE_BRIDGE_IP}/24' || ip addr add {PVE_BRIDGE_IP}/24 dev {PVE_BRIDGE}
             ip link set {PVE_BRIDGE} up
 
-            if [ -n "$UPLINK" ]; then
-              iptables -t nat -C POSTROUTING -s {PVE_SUBNET} -o "$UPLINK" -j MASQUERADE 2>/dev/null || \
-                iptables -t nat -A POSTROUTING -s {PVE_SUBNET} -o "$UPLINK" -j MASQUERADE
-              iptables -C FORWARD -i {PVE_BRIDGE} -o "$UPLINK" -j ACCEPT 2>/dev/null || \
-                iptables -A FORWARD -i {PVE_BRIDGE} -o "$UPLINK" -j ACCEPT
-              iptables -C FORWARD -i "$UPLINK" -o {PVE_BRIDGE} -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
-                iptables -A FORWARD -i "$UPLINK" -o {PVE_BRIDGE} -m state --state RELATED,ESTABLISHED -j ACCEPT
-            fi
-
+            # Ensure dnsmasq only hands out internal bridge DNS (never external 1.1.1.1)
+            cat > /etc/dnsmasq.d/mvc-vmbr0.conf <<'DNSMASQ'
+            port=0
+            interface={PVE_BRIDGE}
+            bind-interfaces
+            dhcp-range=10.20.0.50,10.20.0.150,12h
+            dhcp-option=option:router,{PVE_BRIDGE_IP}
+            dhcp-option=option:dns-server,{PVE_BRIDGE_IP}
+            dhcp-host=52:54:00:12:34:10,10.20.0.10,fcos-node
+            dhcp-host=52:54:00:12:34:20,10.20.0.20,ucore-node
+            DNSMASQ
             systemctl restart dnsmasq
 
-            git config --system --add safe.directory '*' || true
-            chmod +x /usr/local/bin/mvc-git-http.py
-            mkdir -p /srv/git /srv/airgap/k3s /srv/airgap/snaps /srv/airgap/oci-images
-            cat > /etc/systemd/system/mvc-git-http.service <<'UNIT'
+            {nat_block}
+
+            chmod +x /usr/local/bin/mvc-airgap-http.py
+            mkdir -p /srv/airgap/k3s /srv/airgap/snaps /srv/airgap/oci-images /srv/airgap/manifests
+            cat > /etc/systemd/system/mvc-airgap-http.service <<'UNIT'
             [Unit]
-            Description=MVC Git and Airgap HTTP Server
+            Description=MVC Airgap HTTP Artifact Server
             After=network.target
 
             [Service]
             Type=simple
-            Environment=GIT_PORT={PVE_GIT_PORT}
-            ExecStart=/usr/bin/python3 /usr/local/bin/mvc-git-http.py
+            Environment=AIRGAP_PORT={PVE_GIT_PORT}
+            ExecStart=/usr/bin/python3 /usr/local/bin/mvc-airgap-http.py
             Restart=always
 
             [Install]
             WantedBy=multi-user.target
             UNIT
             systemctl daemon-reload
-            systemctl restart mvc-git-http.service
+            systemctl restart mvc-airgap-http.service
             sleep 1
             ss -tln | grep -q ':{PVE_GIT_PORT}'
 
@@ -543,34 +531,45 @@ class ProxmoxHarness:
             ["tar", "-cf", "-", "-C", str(bundle_root), "k3s", "snaps", "oci-images", "manifests"],
             stdout=subprocess.PIPE,
         )
-        ssh_proc = subprocess.Popen(
-            [
-                "ssh",
-                *self._ssh_base_args(),
-                "-p",
-                str(self.ssh_port),
-                "root@127.0.0.1",
-                "tar -xf - -C /srv/airgap",
-            ],
-            stdin=tar_proc.stdout,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        assert tar_proc.stdout is not None
-        tar_proc.stdout.close()
-        out, err = ssh_proc.communicate(timeout=300)
-        tar_rc = tar_proc.wait(timeout=30)
-        if tar_rc != 0 or ssh_proc.returncode != 0:
-            raise RuntimeError(
-                f"Failed to stage airgap artifacts on Proxmox (tar_rc={tar_rc}, ssh_rc={ssh_proc.returncode}): "
-                f"{err.decode('utf-8', errors='replace')} {out.decode('utf-8', errors='replace')}"
+        ssh_proc: subprocess.Popen[bytes] | None = None
+        try:
+            ssh_proc = subprocess.Popen(
+                [
+                    "ssh",
+                    *self._ssh_base_args(),
+                    "-p",
+                    str(self.ssh_port),
+                    "root@127.0.0.1",
+                    "tar -xf - -C /srv/airgap",
+                ],
+                stdin=tar_proc.stdout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
+            assert tar_proc.stdout is not None
+            tar_proc.stdout.close()
+            out, err = ssh_proc.communicate(timeout=300)
+            tar_rc = tar_proc.wait(timeout=30)
+            if tar_rc != 0 or ssh_proc.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to stage airgap artifacts on Proxmox (tar_rc={tar_rc}, ssh_rc={ssh_proc.returncode}): "
+                    f"{err.decode('utf-8', errors='replace')} {out.decode('utf-8', errors='replace')}"
+                )
+        finally:
+            _terminate_proc(tar_proc, timeout=5)
+            _terminate_proc(ssh_proc, timeout=5)
 
-        # Stage guest OS images into Proxmox `local:import` for Terraform `bpg/proxmox` import_from
-        self.pve_scp(BUNDLE_VM_DIR / "fedora-coreos-qemu.qcow2", "/var/lib/vz/import/fedora-coreos.qcow2", cache_key="import-fcos")
-        self.pve_scp(BUNDLE_VM_DIR / "ubuntu-core-24-amd64.img", "/var/lib/vz/import/ubuntu-core-24.raw", cache_key="import-ucore")
+        self.pve_scp(
+            BUNDLE_VM_DIR / "fedora-coreos-qemu.qcow2",
+            "/var/lib/vz/import/fedora-coreos.qcow2",
+            cache_key="import-fcos",
+        )
+        self.pve_scp(
+            BUNDLE_VM_DIR / "ubuntu-core-26-amd64.qcow2",
+            "/var/lib/vz/import/ubuntu-core-26.qcow2",
+            cache_key="import-ucore",
+        )
 
-        # Install & start airgapped CNCF OCI Distribution v2 registry (for gitless Flux OCIRepository)
         self.pve_scp(BUNDLE_BIN_DIR / "registry", "/usr/local/bin/registry", cache_key="oci-registry-bin")
         reg_setup = textwrap.dedent(
             f"""\
@@ -609,7 +608,9 @@ class ProxmoxHarness:
             """
         )
         self.pve_ssh(reg_setup, timeout=60)
-        log.info("Airgap artifacts staged at %s and OCI registry live at %s", self.airgap_http_base, self.oci_registry_addr)
+        log.info(
+            "Airgap artifacts staged at %s and OCI registry live at %s", self.airgap_http_base, self.oci_registry_addr
+        )
 
     def _configure_ceph(self) -> None:
         log.info("Initializing Ceph cluster + OSD + RBD pool '%s' on Proxmox VE...", CEPH_POOL_NAME)
@@ -620,16 +621,21 @@ class ProxmoxHarness:
             test -b /dev/vdb
 
             pveceph init --network {PVE_SUBNET}
-            # Configure single-node Ceph defaults directly in /etc/pve/ceph.conf before starting MON
-            sed -i 's/osd_pool_default_size = .*/osd_pool_default_size = 1/' /etc/pve/ceph.conf
-            sed -i 's/osd_pool_default_min_size = .*/osd_pool_default_min_size = 1/' /etc/pve/ceph.conf
-            cat >> /etc/pve/ceph.conf <<'CEPHCONF'
-            osd_pool_default_size = 1
-            osd_pool_default_min_size = 1
-            osd_crush_chooseleaf_type = 0
-            mon_warn_on_pool_no_redundancy = false
-            mon_allow_pool_size_one = true
-            CEPHCONF
+            # Patch single-node Ceph defaults cleanly inside [global] before MON startup
+            python3 - <<'PY'
+            import configparser
+            cfg = configparser.ConfigParser()
+            cfg.read("/etc/pve/ceph.conf")
+            if "global" not in cfg:
+                cfg["global"] = {{}}
+            cfg["global"]["osd_pool_default_size"] = "1"
+            cfg["global"]["osd_pool_default_min_size"] = "1"
+            cfg["global"]["osd_crush_chooseleaf_type"] = "0"
+            cfg["global"]["mon_warn_on_pool_no_redundancy"] = "false"
+            cfg["global"]["mon_allow_pool_size_one"] = "true"
+            with open("/etc/pve/ceph.conf", "w") as f:
+                cfg.write(f)
+            PY
 
             pveceph mon create
             test -d /var/lib/ceph/mgr/ceph-{PVE_HOSTNAME} || pveceph mgr create
@@ -676,42 +682,6 @@ class ProxmoxHarness:
         if not rbd_storages:
             raise RuntimeError(f"Expected Proxmox RBD storage '{CEPH_STORAGE_ID}' not found in API: {storages}")
         log.info("Verified Ceph RBD storage '%s' active via Proxmox API.", CEPH_STORAGE_ID)
-
-    def publish_git_repo(self, repo_name: str, source_dir: Path) -> str:
-        """Create a bare Git repository from source_dir and serve it via Proxmox Git HTTP server."""
-        with tempfile.TemporaryDirectory(prefix=f"git_{repo_name}_") as td:
-            td_path = Path(td)
-            work_dir = td_path / "work"
-            bare_dir = td_path / f"{repo_name}.git"
-            tar_file = td_path / f"{repo_name}.git.tar"
-
-            shutil.copytree(source_dir, work_dir)
-            git_env = os.environ.copy()
-            git_env.update(
-                {
-                    "GIT_AUTHOR_NAME": "mvc-pytest",
-                    "GIT_AUTHOR_EMAIL": "mvc@local",
-                    "GIT_COMMITTER_NAME": "mvc-pytest",
-                    "GIT_COMMITTER_EMAIL": "mvc@local",
-                }
-            )
-            subprocess.run(["git", "init", "-b", "main"], cwd=str(work_dir), env=git_env, check=True, stdout=subprocess.DEVNULL)
-            subprocess.run(["git", "add", "."], cwd=str(work_dir), env=git_env, check=True)
-            subprocess.run(["git", "commit", "-m", f"Deploy {repo_name} via Flux"], cwd=str(work_dir), env=git_env, check=True, stdout=subprocess.DEVNULL)
-            subprocess.run(["git", "clone", "--bare", str(work_dir), str(bare_dir)], env=git_env, check=True, stdout=subprocess.DEVNULL)
-            subprocess.run(["git", f"--git-dir={bare_dir}", "update-server-info"], check=True)
-            subprocess.run(["tar", "-cf", str(tar_file), "-C", str(td_path), f"{repo_name}.git"], check=True)
-
-            remote_tar = f"/tmp/{repo_name}.git.tar"
-            self.pve_scp(tar_file, remote_tar)
-            self.pve_ssh(
-                f"rm -rf /srv/git/{repo_name}.git && tar -xf {remote_tar} -C /srv/git && "
-                f"chown -R root:root /srv/git/{repo_name}.git && rm -f {remote_tar}"
-            )
-
-        url = f"http://{PVE_BRIDGE_IP}:{PVE_GIT_PORT}/{repo_name}.git"
-        log.info("Published GitOps repository at %s", url)
-        return url
 
     def destroy_vm(self, vmid: int) -> None:
         log.info("Cleaning up Proxmox VM %d...", vmid)

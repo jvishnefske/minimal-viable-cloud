@@ -1,4 +1,4 @@
-"""Minimal command runner for end-to-end IaC tests (outside of iac/)."""
+"""Minimal command runner and pure helpers for end-to-end IaC tests (outside of iac/)."""
 
 from __future__ import annotations
 
@@ -25,6 +25,11 @@ from harness.proxmox import ProxmoxHarness
 
 log = logging.getLogger(__name__)
 
+# Matches INTERVAL_DELAY_MS configured on time-interval-client deployment
+EXPECTED_INTERVAL_DELAY_MS = 75
+MIN_OBSERVED_DURATION_MS = int(EXPECTED_INTERVAL_DELAY_MS * 0.65)
+MESH_APPS = ("time-server", "time-interval-server", "time-interval-client")
+
 
 def _run(
     cmd: list[str],
@@ -44,10 +49,79 @@ def _run(
     )
     if res.returncode != 0:
         raise RuntimeError(
-            f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n"
-            f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            f"Command failed (rc={res.returncode}): {' '.join(cmd)}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
         )
     return res.stdout
+
+
+def rewrite_kubeconfig_server(raw_kubeconfig: str, local_api_port: int) -> str:
+    """Rewrite the cluster API server URL in a kubeconfig YAML to point at a local SSH tunnel port."""
+    lines = []
+    for line in raw_kubeconfig.splitlines():
+        if line.strip().startswith("server: https://"):
+            indent = line[: len(line) - len(line.lstrip())]
+            lines.append(f"{indent}server: https://127.0.0.1:{local_api_port}")
+        else:
+            lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def build_tf_vars(
+    *,
+    api_base: str,
+    password_file: Path,
+    pve_ssh_port: int,
+    airgap_http_base: str,
+    oci_images: list[str],
+    snap_install_order: list[str],
+    guest_cfg: dict[str, Any],
+    work_dir: Path,
+) -> dict[str, Any]:
+    """Build the Terraform/OpenTofu variables payload for a guest OS test run."""
+    return {
+        "os_variant": str(guest_cfg["distro"]),
+        "enable_istio": True,
+        "proxmox_endpoint": api_base,
+        "proxmox_password_file": str(password_file),
+        "proxmox_node": PVE_HOSTNAME,
+        "proxmox_ssh_host": "127.0.0.1",
+        "proxmox_ssh_port": pve_ssh_port,
+        "ceph_storage_id": CEPH_STORAGE_ID,
+        "vm_id": int(guest_cfg["vmid"]),
+        "vm_name": str(guest_cfg["name"]),
+        "vm_ip": str(guest_cfg["ip"]),
+        "vm_mac": str(guest_cfg["mac"]),
+        "vm_memory_mb": int(guest_cfg["ram_mb"]),
+        "vm_cpus": int(guest_cfg["cpus"]),
+        "ssh_private_key_path": str(BUNDLE_SSH_DIR / "id_ed25519"),
+        "ssh_public_key_path": str(BUNDLE_SSH_DIR / "id_ed25519.pub"),
+        "airgap_http_base": airgap_http_base,
+        "oci_images": list(oci_images),
+        "snap_install_order": list(snap_install_order),
+        "work_dir": str(work_dir),
+    }
+
+
+def assert_istio_sidecars_ready(pods: list[dict[str, Any]], apps: tuple[str, ...] = MESH_APPS) -> None:
+    """Assert each active (non-terminating) app pod has a ready istio-proxy sidecar and ready app container."""
+    for app in apps:
+        matching = [
+            p
+            for p in pods
+            if p.get("metadata", {}).get("labels", {}).get("app") == app
+            and p.get("metadata", {}).get("deletionTimestamp") is None
+        ]
+        assert matching, f"No active (non-terminating) pod found with label app={app} in namespace mvc"
+        pod = matching[0]
+        app_statuses = pod.get("status", {}).get("containerStatuses", [])
+        init_statuses = pod.get("status", {}).get("initContainerStatuses", [])
+        all_statuses = app_statuses + init_statuses
+        proxy_status = next((s for s in all_statuses if s.get("name") == "istio-proxy"), None)
+        assert proxy_status is not None, f"Missing istio-proxy on {app}; statuses={all_statuses}"
+        assert proxy_status.get("ready") is True, f"istio-proxy not ready on {app}: {proxy_status}"
+        assert app_statuses and all(s.get("ready") for s in app_statuses), (
+            f"App container not ready on {app}: {app_statuses}"
+        )
 
 
 def run_iac_e2e_test(
@@ -56,11 +130,11 @@ def run_iac_e2e_test(
     work_dir: Path,
 ) -> tuple[str, Path]:
     """Execute the 5 minimal end-to-end steps against standalone IaC:
-      1. Bring up IaC (`tofu init` + `tofu apply`: Butane -> Ignition -> Terraform + Istio + Flux)
-      2. Generate gitless GitOps manifest & push OCI artifact (`kubectl kustomize` + `flux push artifact`)
-      3. Reconcile Flux (`flux reconcile source oci` + `flux reconcile kustomization`)
-      4. Call Connect RPC service over Istio STRICT mTLS (`time-interval-client --once`)
-      5. Screenshot OTel trace in Grafana (`output/grafana-<distro>.png`)
+    1. Bring up IaC (`tofu init` + `tofu apply`: Butane -> Ignition -> Terraform + Istio + Flux)
+    2. Generate gitless GitOps manifest & push OCI artifact (`kubectl kustomize` + `flux push artifact`)
+    3. Reconcile Flux (`flux reconcile source oci` + `flux reconcile kustomization`)
+    4. Call Connect RPC service over Istio STRICT mTLS (`time-interval-client --once`)
+    5. Assert exact RPC trace + per-hop Istio Envoy spans in Tempo & screenshot Grafana
     """
     distro = str(guest_cfg["distro"])
     vmid = int(guest_cfg["vmid"])
@@ -68,33 +142,17 @@ def run_iac_e2e_test(
     tf_vars = work_dir / "vars.tfvars.json"
     tf_data_dir = work_dir / ".terraform"
 
-    tf_vars.write_text(
-        json.dumps(
-            {
-                "os_variant": distro,
-                "enable_istio": True,
-                "proxmox_endpoint": pve.api_base,
-                "proxmox_password_file": str(pve.password_file),
-                "proxmox_node": PVE_HOSTNAME,
-                "proxmox_ssh_host": "127.0.0.1",
-                "proxmox_ssh_port": pve.ssh_port,
-                "ceph_storage_id": CEPH_STORAGE_ID,
-                "vm_id": vmid,
-                "vm_name": str(guest_cfg["name"]),
-                "vm_ip": str(guest_cfg["ip"]),
-                "vm_mac": str(guest_cfg["mac"]),
-                "vm_memory_mb": int(guest_cfg["ram_mb"]),
-                "vm_cpus": int(guest_cfg["cpus"]),
-                "ssh_private_key_path": str(BUNDLE_SSH_DIR / "id_ed25519"),
-                "ssh_public_key_path": str(BUNDLE_SSH_DIR / "id_ed25519.pub"),
-                "airgap_http_base": pve.airgap_http_base,
-                "oci_images": pve.bundle_manifest["oci_images"],
-                "snap_install_order": pve.bundle_manifest["snap_install_order"],
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
+    vars_payload = build_tf_vars(
+        api_base=pve.api_base,
+        password_file=pve.password_file,
+        pve_ssh_port=pve.ssh_port,
+        airgap_http_base=pve.airgap_http_base,
+        oci_images=pve.bundle_manifest["oci_images"],
+        snap_install_order=pve.bundle_manifest["snap_install_order"],
+        guest_cfg=guest_cfg,
+        work_dir=work_dir,
     )
+    tf_vars.write_text(json.dumps(vars_payload, indent=2), encoding="utf-8")
 
     tf_env = os.environ.copy()
     tf_env["TF_DATA_DIR"] = str(tf_data_dir)
@@ -140,24 +198,13 @@ def run_iac_e2e_test(
         assert outputs["istio_enabled"]["value"] is True
         assert len(str(outputs["config_sha256"]["value"])) == 64
 
-        # Verify VM disk is backed by Proxmox Ceph RBD storage
         vm_cfg = pve.pve_ssh(f"qm config {vmid}").stdout
         assert f"{CEPH_STORAGE_ID}:" in vm_cfg, f"Expected Ceph RBD disk in VM config:\n{vm_cfg}"
 
-        # Extract kubeconfig over SSH tunnel to cluster API
         raw_kc = pve.guest_ssh(vm_ip, ssh_user, kubeconfig_cmd, timeout=60).stdout
         local_api_port, api_fwd = pve.start_port_forward(vm_ip, k8s_api_port)
         kubeconfig = work_dir / f"kubeconfig-{distro}.yaml"
-        kubeconfig.write_text(
-            "\n".join(
-                (f"{line[:len(line)-len(line.lstrip())]}server: https://127.0.0.1:{local_api_port}")
-                if line.strip().startswith("server: https://")
-                else line
-                for line in raw_kc.splitlines()
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        kubeconfig.write_text(rewrite_kubeconfig_server(raw_kc, local_api_port), encoding="utf-8")
         k8s_env = os.environ.copy()
         k8s_env["KUBECONFIG"] = str(kubeconfig)
 
@@ -183,7 +230,6 @@ def run_iac_e2e_test(
             timeout=120,
         )
 
-        # Apply gitless Flux OCIRepository + Kustomization
         ocirepo_yaml = (
             (IAC_DIR / "gitops" / "flux-ocirepo.yaml.tftpl")
             .read_text(encoding="utf-8")
@@ -201,15 +247,19 @@ def run_iac_e2e_test(
             timeout=330,
         )
 
-        # Confirm all 3 Connect RPC services have Istio sidecars (2/2) + STRICT mTLS
         pods = json.loads(_run(["kubectl", "-n", "mvc", "get", "pods", "-o", "json"], env=k8s_env, timeout=30))["items"]
-        for app in ("time-server", "time-interval-server", "time-interval-client"):
-            pod = next(p for p in pods if p.get("metadata", {}).get("labels", {}).get("app") == app)
-            statuses = pod.get("status", {}).get("containerStatuses", [])
-            assert "istio-proxy" in {s["name"] for s in statuses}, f"Missing istio-proxy on {app}"
-            assert len(statuses) >= 2 and all(s.get("ready") for s in statuses), f"Containers not ready on {app}"
+        assert_istio_sidecars_ready(pods)
         mtls_mode = _run(
-            ["kubectl", "-n", "mvc", "get", "peerauthentication", "mvc-strict-mtls", "-o", "jsonpath={.spec.mtls.mode}"],
+            [
+                "kubectl",
+                "-n",
+                "mvc",
+                "get",
+                "peerauthentication",
+                "mvc-strict-mtls",
+                "-o",
+                "jsonpath={.spec.mtls.mode}",
+            ],
             env=k8s_env,
             timeout=30,
         ).strip()
@@ -235,13 +285,18 @@ def run_iac_e2e_test(
         rpc_result = json.loads(call_stdout.splitlines()[-1])
         log.info("Connect RPC call over Istio mTLS (%s): %s", distro, rpc_result)
         assert rpc_result["os_distro"] == distro
-        assert int(rpc_result["duration_ms"]) >= 50
-        assert rpc_result.get("trace_id")
+        assert int(rpc_result["duration_ms"]) >= MIN_OBSERVED_DURATION_MS, (
+            f"Expected observed duration >= {MIN_OBSERVED_DURATION_MS}ms "
+            f"(delay={EXPECTED_INTERVAL_DELAY_MS}ms), got {rpc_result}"
+        )
+        rpc_trace_id = str(rpc_result["trace_id"])
+        assert len(rpc_trace_id) == 32, f"Invalid OTel trace_id from RPC call: {rpc_trace_id}"
 
-        # 5. Assert OTel trace in Tempo & capture Grafana screenshot
+        # 5. Verify the EXACT RPC trace ID (with all 3 services + per-hop Istio Envoy spans) in Tempo & screenshot Grafana
         tempo_port, tempo_fwd = pve.start_port_forward(vm_ip, 30320)
         grafana_port, grafana_fwd = pve.start_port_forward(vm_ip, 30300)
-        trace_id, _ = wait_for_otel_trace(tempo_port, distro, timeout_s=180)
+        trace_id, _ = wait_for_otel_trace(tempo_port, distro, trace_id=rpc_trace_id, timeout_s=180)
+        assert trace_id == rpc_trace_id
         screenshot_path = capture_grafana_trace_screenshot(grafana_port, trace_id, distro)
         return trace_id, screenshot_path
     finally:

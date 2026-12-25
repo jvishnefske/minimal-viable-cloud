@@ -111,3 +111,8 @@ variable "snap_install_order" {
   default     = ["core22", "microk8s"]
   description = "Ordered list of snaps to ack & install offline on Ubuntu Core."
 }
+
+variable "work_dir" {
+  type        = string
+  description = "Per-run writable scratch directory outside the source tree for generated artifacts (e.g. cidata ISO)."
+}

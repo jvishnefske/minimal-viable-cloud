@@ -112,7 +112,7 @@ func main() {
 		_ = shutdown(shCtx)
 	}()
 
-	otelInterceptor, err := otelconnect.NewInterceptor()
+	otelInterceptor, err := otelconnect.NewInterceptor(otelconnect.WithTrustRemote())
 	if err != nil {
 		log.Fatalf("otelconnect interceptor: %v", err)
 	}

@@ -3,8 +3,10 @@ locals {
 }
 
 # Pluggable OS provisioning modules.
+# Every OS module implements the uniform output contract:
+#   (vm_id, vm_ip, ssh_user, kubectl_cmd, kubeconfig_cmd, k8s_api_port, config_sha256, k8s_ready_id)
 # Adding a future NixOS replacement (`modules/nixos`) requires only a new module block
-# exposing the same contract: (vm_id, vm_ip, ssh_user, kubectl_cmd, k8s_api_port, config_sha256).
+# exposing those exact outputs.
 
 module "fedora_coreos" {
   count  = var.os_variant == "fedora-coreos" ? 1 : 0
@@ -46,6 +48,7 @@ module "ubuntu_core" {
   airgap_http_base     = var.airgap_http_base
   oci_images           = var.oci_images
   snap_install_order   = var.snap_install_order
+  work_dir             = var.work_dir
 }
 
 locals {
@@ -56,17 +59,17 @@ locals {
     kubectl_cmd    = module.fedora_coreos[0].kubectl_cmd
     kubeconfig_cmd = module.fedora_coreos[0].kubeconfig_cmd
     k8s_api_port   = module.fedora_coreos[0].k8s_api_port
-    config_sha256  = module.fedora_coreos[0].ignition_sha256
-    ready_id       = module.fedora_coreos[0].k8s_ready_id
-  } : {
+    config_sha256  = module.fedora_coreos[0].config_sha256
+    k8s_ready_id   = module.fedora_coreos[0].k8s_ready_id
+    } : {
     vm_id          = module.ubuntu_core[0].vm_id
     vm_ip          = module.ubuntu_core[0].vm_ip
     ssh_user       = module.ubuntu_core[0].ssh_user
     kubectl_cmd    = module.ubuntu_core[0].kubectl_cmd
     kubeconfig_cmd = module.ubuntu_core[0].kubeconfig_cmd
     k8s_api_port   = module.ubuntu_core[0].k8s_api_port
-    config_sha256  = module.ubuntu_core[0].cloud_init_sha256
-    ready_id       = module.ubuntu_core[0].k8s_ready_id
+    config_sha256  = module.ubuntu_core[0].config_sha256
+    k8s_ready_id   = module.ubuntu_core[0].k8s_ready_id
   }
 }
 
@@ -82,5 +85,5 @@ module "k8s_platform" {
   kubectl_cmd          = local.active_os.kubectl_cmd
   airgap_http_base     = var.airgap_http_base
   enable_istio         = var.enable_istio
-  cluster_ready_id     = local.active_os.ready_id
+  cluster_ready_id     = local.active_os.k8s_ready_id
 }

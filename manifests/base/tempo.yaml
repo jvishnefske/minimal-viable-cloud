@@ -91,9 +91,11 @@ spec:
       port: 3200
       targetPort: 3200
       nodePort: 30320
-    - name: otlp-grpc
+    - name: grpc-otlp
+      appProtocol: grpc
       port: 4317
       targetPort: 4317
-    - name: otlp-http
+    - name: http-otlp
+      appProtocol: http
       port: 4318
       targetPort: 4318

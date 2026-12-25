@@ -5,40 +5,76 @@ Standalone Infrastructure-as-Code (`iac/`) with **Istio** service mesh support a
 ## Architecture
 
 ### 1. Standalone IaC (`iac/`)
-The IaC has zero pytest dependencies and follows a pluggable OS module design:
+The IaC has zero pytest dependencies and uses a pluggable OS module design:
 
-- **Fedora CoreOS pipeline**: **Butane (YAML)** ([iac/butane/fedora-coreos.bu.tftpl](iac/butane/fedora-coreos.bu.tftpl)) → **Ignition (JSON)** ([iac/butane/butane_compile.py](iac/butane/butane_compile.py)) → **Terraform/OpenTofu Provisioning & Replacement** ([iac/terraform/modules/fedora_coreos/main.tf](iac/terraform/modules/fedora_coreos/main.tf)). Any change to the Butane template recompiles Ignition JSON and triggers immutable VM replacement via `lifecycle.replace_triggered_by` on Ceph RBD (`vm-pool`).
-- **Ubuntu Core 24 pipeline**: NoCloud cloud-init (`adduser --extrausers`) → UEFI/OVMF Proxmox VM on Ceph RBD + strictly confined MicroK8s ([iac/terraform/modules/ubuntu_core/main.tf](iac/terraform/modules/ubuntu_core/main.tf)).
-- **Pluggable OS interface (future NixOS option)**: [iac/terraform/main.tf](iac/terraform/main.tf) dispatches on `var.os_variant` (`fedora-coreos`, `ubuntu-core`) over a uniform module output contract (`vm_id`, `vm_ip`, `ssh_user`, `kubectl_cmd`, `kubeconfig_cmd`, `k8s_api_port`, `config_sha256`), allowing a future `modules/nixos` module to replace CoreOS without touching the Kubernetes/Istio/Flux layers.
-- **OS-agnostic Platform layer**: [iac/terraform/modules/k8s_platform/main.tf](iac/terraform/modules/k8s_platform/main.tf) installs **Istio** (`enable_istio = true`, with `STRICT` mTLS and OTel tracing to Tempo) and minimal **Flux CD** (`source-controller`, `kustomize-controller`) offline.
-- **Gitless GitOps**: [iac/gitops/flux-ocirepo.yaml.tftpl](iac/gitops/flux-ocirepo.yaml.tftpl) uses Flux `OCIRepository` + `Kustomization` backed by an airgapped OCI Distribution v2 registry (no Git server or repo required).
+- **Fedora CoreOS (`k3s`)**: **Butane (YAML)** ([iac/butane/fedora-coreos.bu.tftpl](iac/butane/fedora-coreos.bu.tftpl)) → **Ignition (JSON)** ([iac/butane/butane_compile.py](iac/butane/butane_compile.py)) → **Terraform/OpenTofu Provisioning & Replacement** ([iac/terraform/modules/fedora_coreos/main.tf](iac/terraform/modules/fedora_coreos/main.tf)). Any change to the Butane template recompiles Ignition JSON and triggers immutable VM replacement via `lifecycle.replace_triggered_by` on Ceph RBD (`vm-pool`).
+- **Ubuntu Core 26 (`microk8s` strict snap)**: NoCloud cloud-init (`adduser --extrausers`) → UEFI/OVMF Proxmox VM on Ceph RBD + strictly confined MicroK8s (`core22` + `microk8s` installed offline with signed assertions, [iac/terraform/modules/ubuntu_core/main.tf](iac/terraform/modules/ubuntu_core/main.tf)).
+- **Pluggable OS contract (future NixOS option)**: [iac/terraform/main.tf](iac/terraform/main.tf) dispatches on `var.os_variant` (`fedora-coreos`, `ubuntu-core`) over a uniform module output contract:
+  - `vm_id`, `vm_ip`, `ssh_user`, `kubectl_cmd`, `kubeconfig_cmd`, `k8s_api_port`, `config_sha256`, `k8s_ready_id`
+  - Adding a future `modules/nixos` module exposing these exact outputs replaces CoreOS without touching the Kubernetes/Istio/Flux layers.
+- **OS-agnostic Platform layer**: [iac/terraform/modules/k8s_platform/main.tf](iac/terraform/modules/k8s_platform/main.tf) installs **Istio** (`enable_istio = true`, with `STRICT` mTLS and OTel tracing to Tempo) and minimal **Flux CD** (`source-controller`, `kustomize-controller`) offline, applying CRDs first and waiting for `Established` before remaining resources.
+- **Gitless GitOps**: [iac/gitops/flux-ocirepo.yaml.tftpl](iac/gitops/flux-ocirepo.yaml.tftpl) uses Flux `OCIRepository` + `Kustomization` backed by an airgapped CNCF OCI Distribution v2 registry (`10.20.0.1:5000`, no Git server or repo required).
 
 ### 2. Single-Folder Airgap Bundle (`airgap-bundle/`)
 Populate once while online:
 ```bash
 nix develop --command python3 scripts/prepare_airgap_bundle.py
 ```
-All binary requirements are staged under `airgap-bundle/` (`vm-images/`, `k3s/`, `snaps/`, `oci-images/`, `manifests/`, `bin/registry`, `terraform-plugins/`, `ssh/`). During `pytest`, QEMU enforces `-netdev user,restrict=on` so Proxmox VE, Fedora CoreOS, and Ubuntu Core run completely offline.
+All binary requirements (~11 GB total) are placed under `airgap-bundle/` (`vm-images/`, `k3s/`, `snaps/`, `oci-images/`, `manifests/`, `bin/registry`, `terraform-plugins/`, `ssh/`, plus SHA-256 checksums in `bundle-manifest.json`). During `pytest`, QEMU enforces `-netdev user,restrict=on` (verified by `test_proxmox_airgap_enforced`) so Proxmox VE, Fedora CoreOS, and Ubuntu Core 26 run completely offline.
 
 ### 3. Minimal IaC Pytest (`tests/`)
-Two separate independent test cases reusing the session-scoped Proxmox VE + Ceph harness (random root password saved to `output/proxmox_password.txt`):
-- `tests/test_iac_fedora_coreos.py`
-- `tests/test_iac_ubuntu_core.py`
+- **Fast unit tests** (`pytest -m unit`): [tests/test_unit_helpers.py](tests/test_unit_helpers.py), [tests/test_compare_os_sloc.py](tests/test_compare_os_sloc.py) — no VM or network required.
+- **End-to-end tests** (`pytest -m e2e`, sharing the session-scoped Proxmox VE + Ceph harness):
+  - [tests/test_proxmox_harness.py](tests/test_proxmox_harness.py) — verifies `0600` random password file, PVE API node health, Ceph RBD `vm-pool` storage, and airgap egress blocking.
+  - [tests/test_iac_fedora_coreos.py](tests/test_iac_fedora_coreos.py) — independent Fedora CoreOS (`k3s`) test.
+  - [tests/test_iac_ubuntu_core.py](tests/test_iac_ubuntu_core.py) — independent Ubuntu Core 26 (`microk8s` strict) test.
 
-Each test executes only minimal commands outside `iac/`:
+Each OS test executes 5 minimal steps outside `iac/`:
 1. **Bring up IaC**: `tofu init -plugin-dir=...` + `tofu apply`
 2. **Generate gitless GitOps manifest**: `kubectl kustomize` + `flux push artifact --insecure-registry` + apply `OCIRepository`/`Kustomization`
 3. **Reconcile Flux**: `flux reconcile source oci` + `flux reconcile kustomization --with-source`
 4. **Call service**: synchronous Connect RPC `TimeIntervalService/GetInterval` → `TimeService/GetTime` over Istio `STRICT` mTLS (`time-interval-client --once`)
-5. **Screenshot OTel Grafana**: assert distributed Connect RPC + Istio Envoy spans in Tempo and save `output/grafana-fedora-coreos.png` and `output/grafana-ubuntu-core.png`
+5. **Verify exact OTel trace & screenshot Grafana**: fetches the exact `trace_id` from step 4 in Tempo, asserts all 3 Connect RPC services and per-hop Istio Envoy proxy spans (`client → interval-server` and `interval-server → time-server`), and captures `output/grafana-fedora-coreos.png` and `output/grafana-ubuntu-core.png`.
+
+## Host Requirements & Configuration
+
+- **Hardware**: Linux x86_64 with `/dev/kvm` and nested virtualization enabled (`/sys/module/kvm_intel/parameters/nested == Y` or `kvm_amd`).
+- **Memory**: ≥ 24 GiB host RAM recommended (default 16 GiB for Proxmox VE + Ceph, hosting one 4.5 GiB guest VM at a time).
+- **Disk**: ~11 GB for `airgap-bundle/` plus ~4–6 GB temporary overlay space under `output/session/` (cleaned automatically on teardown).
+- **Runtime**: ~13–14 minutes for the full end-to-end suite (after `airgap-bundle/` is prepared).
+
+### Environment Variables
+| Variable | Default | Purpose |
+|---|---|---|
+| `MVC_BUNDLE_DIR` | `./airgap-bundle` | Single folder holding all airgap binaries/images |
+| `MVC_CACHE_DIR` | `./.cache` | Build cache used only during `prepare_airgap_bundle.py` |
+| `MVC_OUTPUT_DIR` | `./output` | Test outputs (`proxmox_password.txt`, `grafana-*.png`, `session/`) |
+| `MVC_AIRGAP_RESTRICT` | `1` | Set `0` to disable QEMU `restrict=on` network isolation |
+| `MVC_PVE_RAM_MB` | `16384` | RAM (MiB) allocated to the Proxmox VE VM |
+| `MVC_PVE_CPUS` | `8` | vCPUs allocated to the Proxmox VE VM |
+| `MVC_K3S_VERSION` | *(latest)* | Optional pinned k3s release tag for `prepare_airgap_bundle.py` |
 
 ## Running
 
 ```bash
-# Run both independent IaC test cases sharing the Proxmox + Ceph harness
+# Fast unit tests & linters (no KVM required)
+nix develop --command pytest -m unit --cov=scripts.compare_os_sloc --cov=tests.iac_helpers --cov=harness.observability
+
+# Full airgapped end-to-end suite (Proxmox + Ceph + Fedora CoreOS + Ubuntu Core 26)
 nix develop --command pytest
 
-# Or run either OS independently
+# Run either OS independently
 nix develop --command pytest tests/test_iac_fedora_coreos.py
 nix develop --command pytest tests/test_iac_ubuntu_core.py
+
+# Compare SLOC across Fedora CoreOS, Ubuntu Core, and NixOS
+python3 scripts/compare_os_sloc.py
 ```
+
+## Cleanup & Recovery After a Failed Run
+
+- Normal teardown automatically destroys guest VMs via `tofu destroy`, shuts down Proxmox VE, and deletes `output/session/*.qcow2`.
+- QEMU is spawned with `PR_SET_PDEATHSIG(SIGTERM)` and an `atexit` handler to prevent orphaned VMs. If a run is interrupted externally, clean leftover files with:
+  ```bash
+  rm -rf output/session
+  ```

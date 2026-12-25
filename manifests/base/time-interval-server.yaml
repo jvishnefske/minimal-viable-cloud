@@ -43,11 +43,9 @@ metadata:
   name: time-interval-server
   namespace: mvc
 spec:
-  type: NodePort
   selector:
     app: time-interval-server
   ports:
     - name: http
       port: 8081
       targetPort: 8081
-      nodePort: 30381

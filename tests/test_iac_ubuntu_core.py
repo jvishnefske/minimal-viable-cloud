@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from harness.config import GUEST_UBUNTU_CORE
 from harness.proxmox import ProxmoxHarness
 from tests.iac_helpers import run_iac_e2e_test
 
 
+@pytest.mark.e2e
 def test_iac_ubuntu_core_istio_gitless_flux(
     proxmox_harness: ProxmoxHarness,
     tmp_path: Path,
