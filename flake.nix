@@ -15,6 +15,13 @@
         pyyaml
         playwright
       ]);
+      tfProviders = with pkgs.terraform-providers; [
+        bpg_proxmox
+        hashicorp_external
+        hashicorp_local
+        hashicorp_null
+      ];
+      tofuWithProviders = pkgs.opentofu.withPlugins (_: tfProviders);
     in
     {
       devShells.${system}.default = pkgs.mkShell {
@@ -27,6 +34,7 @@
           protoc-gen-connect-go
           xorriso
           butane
+          tofuWithProviders
           mtools
           fluxcd
           kubectl
@@ -47,6 +55,7 @@
           export CHROMIUM_EXECUTABLE="${pkgs.chromium}/bin/chromium"
           export OVMF_CODE="${pkgs.OVMF.fd}/FV/OVMF_CODE.fd"
           export OVMF_VARS="${pkgs.OVMF.fd}/FV/OVMF_VARS.fd"
+          export NIX_TF_PROVIDERS="${pkgs.symlinkJoin { name = "tf-providers"; paths = tfProviders; }}"
         '';
       };
     };

@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -35,6 +38,9 @@ func envInt64(key string, fallback int64) int64 {
 }
 
 func main() {
+	once := flag.Bool("once", false, "Invoke GetInterval once, print JSON result to stdout, flush traces, and exit")
+	flag.Parse()
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -64,7 +70,7 @@ func main() {
 
 	intervalServerURL := os.Getenv("TIME_INTERVAL_SERVER_URL")
 	if intervalServerURL == "" {
-		intervalServerURL = "http://time-interval-server:8081"
+		intervalServerURL = "http://time-interval-server.mvc.svc.cluster.local:8081"
 	}
 
 	client := intervalv1connect.NewTimeIntervalServiceClient(
@@ -77,7 +83,7 @@ func main() {
 	pollMs := envInt64("POLL_INTERVAL_MS", 4000)
 	tracer := otel.Tracer("time-interval-client")
 
-	callOnce := func() {
+	callOnce := func() (map[string]any, error) {
 		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 
@@ -95,25 +101,41 @@ func main() {
 		if err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
-			log.Printf("GetInterval error: %v", err)
-			return
+			return nil, err
 		}
 
 		span.SetAttributes(
 			attribute.Int64("interval.observed_duration_ms", resp.Msg.GetDurationMs()),
 			attribute.String("time_server.host", resp.Msg.GetTimeServerHost()),
 		)
-		log.Printf("GetInterval OK os=%s duration_ms=%d start=%s end=%s trace_id=%s",
-			resp.Msg.GetOsDistro(),
-			resp.Msg.GetDurationMs(),
-			resp.Msg.GetStartTime().AsTime().Format(time.RFC3339Nano),
-			resp.Msg.GetEndTime().AsTime().Format(time.RFC3339Nano),
-			span.SpanContext().TraceID().String(),
-		)
+		result := map[string]any{
+			"os_distro":            resp.Msg.GetOsDistro(),
+			"duration_ms":          resp.Msg.GetDurationMs(),
+			"start_time":           resp.Msg.GetStartTime().AsTime().Format(time.RFC3339Nano),
+			"end_time":             resp.Msg.GetEndTime().AsTime().Format(time.RFC3339Nano),
+			"time_server_host":     resp.Msg.GetTimeServerHost(),
+			"interval_server_host": resp.Msg.GetIntervalServerHost(),
+			"trace_id":             span.SpanContext().TraceID().String(),
+		}
+		return result, nil
+	}
+
+	if *once {
+		res, err := callOnce()
+		if err != nil {
+			log.Fatalf("GetInterval error: %v", err)
+		}
+		b, _ := json.Marshal(res)
+		fmt.Println(string(b))
+		return
 	}
 
 	log.Printf("time-interval-client (%s) polling %s every %dms", serviceName, intervalServerURL, pollMs)
-	callOnce()
+	if res, err := callOnce(); err != nil {
+		log.Printf("GetInterval error: %v", err)
+	} else {
+		log.Printf("GetInterval OK os=%s duration_ms=%v trace_id=%s", res["os_distro"], res["duration_ms"], res["trace_id"])
+	}
 
 	ticker := time.NewTicker(time.Duration(pollMs) * time.Millisecond)
 	defer ticker.Stop()
@@ -123,7 +145,11 @@ func main() {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			callOnce()
+			if res, err := callOnce(); err != nil {
+				log.Printf("GetInterval error: %v", err)
+			} else {
+				log.Printf("GetInterval OK os=%s duration_ms=%v trace_id=%s", res["os_distro"], res["duration_ms"], res["trace_id"])
+			}
 		}
 	}
 }

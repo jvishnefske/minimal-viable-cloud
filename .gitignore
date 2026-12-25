@@ -330,3 +330,6 @@ output/
 *.iso
 *.tar
 proxmox_password.txt
+iac/terraform/.generated/
+.terraform/
+.terraform.lock.hcl

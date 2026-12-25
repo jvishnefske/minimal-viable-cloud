@@ -1,0 +1,113 @@
+variable "os_variant" {
+  type        = string
+  description = "Immutable OS implementation to provision: 'fedora-coreos' or 'ubuntu-core' (future: 'nixos')."
+  validation {
+    condition     = contains(["fedora-coreos", "ubuntu-core"], var.os_variant)
+    error_message = "os_variant must be one of: fedora-coreos, ubuntu-core."
+  }
+}
+
+variable "enable_istio" {
+  type        = bool
+  default     = true
+  description = "Install the Istio service mesh control plane (istiod) with OTel tracing and mTLS support."
+}
+
+variable "proxmox_endpoint" {
+  type        = string
+  description = "Proxmox VE API endpoint URL (e.g. https://127.0.0.1:8006/api2/json)."
+}
+
+variable "proxmox_username" {
+  type        = string
+  default     = "root@pam"
+  description = "Proxmox VE API username."
+}
+
+variable "proxmox_password_file" {
+  type        = string
+  description = "Path to file containing the Proxmox VE password."
+}
+
+variable "proxmox_node" {
+  type        = string
+  default     = "pve-node"
+  description = "Target Proxmox VE node name."
+}
+
+variable "proxmox_ssh_host" {
+  type        = string
+  default     = "127.0.0.1"
+  description = "SSH host for reaching the Proxmox VE node."
+}
+
+variable "proxmox_ssh_port" {
+  type        = number
+  default     = 22
+  description = "SSH port for reaching the Proxmox VE node."
+}
+
+variable "ceph_storage_id" {
+  type        = string
+  default     = "vm-pool"
+  description = "Proxmox Ceph RBD storage pool ID for VM disks."
+}
+
+variable "vm_id" {
+  type        = number
+  description = "Proxmox VM ID."
+}
+
+variable "vm_name" {
+  type        = string
+  description = "VM name and guest hostname."
+}
+
+variable "vm_ip" {
+  type        = string
+  description = "Static/reserved IP address assigned to the guest VM on vmbr0."
+}
+
+variable "vm_mac" {
+  type        = string
+  description = "MAC address for deterministic DHCP assignment on vmbr0."
+}
+
+variable "vm_memory_mb" {
+  type        = number
+  default     = 4608
+  description = "VM RAM in MiB."
+}
+
+variable "vm_cpus" {
+  type        = number
+  default     = 4
+  description = "VM vCPU count."
+}
+
+variable "ssh_private_key_path" {
+  type        = string
+  description = "Path to SSH private key used for provisioning."
+}
+
+variable "ssh_public_key_path" {
+  type        = string
+  description = "Path to SSH public key injected into guest OS."
+}
+
+variable "airgap_http_base" {
+  type        = string
+  default     = "http://10.20.0.1:8090/airgap"
+  description = "Internal airgap HTTP server base URL reachable from guest VMs."
+}
+
+variable "oci_images" {
+  type        = list(string)
+  description = "List of OCI image tarball filenames staged under airgap_http_base/oci-images/."
+}
+
+variable "snap_install_order" {
+  type        = list(string)
+  default     = ["core22", "microk8s"]
+  description = "Ordered list of snaps to ack & install offline on Ubuntu Core."
+}

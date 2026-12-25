@@ -17,6 +17,7 @@ from typing import Any
 import requests
 
 from harness.config import (
+    BUNDLE_BIN_DIR,
     BUNDLE_DIR,
     BUNDLE_K3S_DIR,
     BUNDLE_MANIFEST_JSON,
@@ -24,6 +25,7 @@ from harness.config import (
     BUNDLE_OCI_DIR,
     BUNDLE_SNAPS_DIR,
     BUNDLE_SSH_DIR,
+    BUNDLE_TF_PLUGINS_DIR,
     BUNDLE_VM_DIR,
     CACHE_DIR,
     DEBIAN_CLOUD_URL,
@@ -65,6 +67,8 @@ def load_airgap_manifest() -> dict[str, Any]:
         BUNDLE_MANIFESTS_DIR / "istio-install.yaml",
         BUNDLE_SSH_DIR / "id_ed25519",
         BUNDLE_SSH_DIR / "id_ed25519.pub",
+        BUNDLE_BIN_DIR / "registry",
+        BUNDLE_TF_PLUGINS_DIR,
     ]
     for snap_name in manifest.get("snap_install_order", []):
         required_paths.append(BUNDLE_SNAPS_DIR / f"{snap_name}.snap")

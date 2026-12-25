@@ -7,19 +7,19 @@ from collections.abc import Generator
 
 import pytest
 
-from harness.config import CEPH_STORAGE_ID, PVE_HOSTNAME
+from harness.config import CEPH_STORAGE_ID, OUTPUT_DIR, PVE_HOSTNAME
 from harness.proxmox import ProxmoxHarness
 
 log = logging.getLogger(__name__)
 
 
 @pytest.fixture(scope="session")
-def proxmox_harness(tmp_path_factory: pytest.TempPathFactory) -> Generator[ProxmoxHarness, None, None]:
+def proxmox_harness() -> Generator[ProxmoxHarness, None, None]:
     """Boot Proxmox PVE with a random password saved to file and configure Ceph RBD storage.
 
     Reused across independent Fedora CoreOS and Ubuntu Core test cases.
     """
-    session_dir = tmp_path_factory.mktemp("proxmox_pve_session")
+    session_dir = OUTPUT_DIR / "session"
     harness = ProxmoxHarness(session_dir=session_dir)
     try:
         harness.start()

@@ -7,11 +7,12 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUNDLE_DIR = Path(os.environ.get("MVC_BUNDLE_DIR", str(REPO_ROOT / "airgap-bundle")))
-# Legacy cache dir (reused if a base image was already baked there)
 CACHE_DIR = Path(os.environ.get("MVC_CACHE_DIR", str(REPO_ROOT / ".cache")))
 OUTPUT_DIR = Path(os.environ.get("MVC_OUTPUT_DIR", str(REPO_ROOT / "output")))
 MANIFESTS_DIR = REPO_ROOT / "manifests"
 SERVICES_DIR = REPO_ROOT / "services"
+IAC_DIR = REPO_ROOT / "iac"
+IAC_TF_DIR = IAC_DIR / "terraform"
 
 # Single airgap bundle subdirectories
 BUNDLE_VM_DIR = BUNDLE_DIR / "vm-images"
@@ -20,6 +21,8 @@ BUNDLE_SNAPS_DIR = BUNDLE_DIR / "snaps"
 BUNDLE_OCI_DIR = BUNDLE_DIR / "oci-images"
 BUNDLE_MANIFESTS_DIR = BUNDLE_DIR / "manifests"
 BUNDLE_SSH_DIR = BUNDLE_DIR / "ssh"
+BUNDLE_BIN_DIR = BUNDLE_DIR / "bin"
+BUNDLE_TF_PLUGINS_DIR = BUNDLE_DIR / "terraform-plugins"
 BUNDLE_MANIFEST_JSON = BUNDLE_DIR / "bundle-manifest.json"
 
 PVE_PASSWORD_FILE = OUTPUT_DIR / "proxmox_password.txt"
@@ -37,6 +40,7 @@ UBUNTU_CORE_URL = (
 K3S_RELEASE_API = "https://api.github.com/repos/k3s-io/k3s/releases/latest"
 K3S_INSTALL_SCRIPT_URL = "https://get.k3s.io"
 MICROK8S_SNAP_CHANNEL = "1.35-strict/stable"
+OCI_REGISTRY_IMAGE = "docker.io/library/registry:2.8.3"
 
 APP_OCI_IMAGES = [
     "docker.io/grafana/tempo:2.6.1",
@@ -49,6 +53,7 @@ PVE_BRIDGE = "vmbr0"
 PVE_BRIDGE_IP = "10.20.0.1"
 PVE_SUBNET = "10.20.0.0/24"
 PVE_GIT_PORT = 8090
+PVE_OCI_REGISTRY_PORT = 5000
 
 CEPH_POOL_NAME = "vm-pool"
 CEPH_STORAGE_ID = "vm-pool"
@@ -62,7 +67,7 @@ PVE_CPUS = int(os.environ.get("MVC_PVE_CPUS", "8"))
 GUEST_FEDORA = {
     "distro": "fedora-coreos",
     "vmid": 201,
-    "name": "fedora-coreos",
+    "name": "fcos-node",
     "mac": "52:54:00:12:34:10",
     "ip": "10.20.0.10",
     "user": "core",
@@ -74,7 +79,7 @@ GUEST_FEDORA = {
 GUEST_UBUNTU_CORE = {
     "distro": "ubuntu-core",
     "vmid": 202,
-    "name": "ubuntu-core",
+    "name": "ucore-node",
     "mac": "52:54:00:12:34:20",
     "ip": "10.20.0.20",
     "user": "ubuntu",

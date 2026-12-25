@@ -20,6 +20,7 @@ import urllib3
 
 from harness.config import (
     AIRGAP_RESTRICT_NET,
+    BUNDLE_BIN_DIR,
     BUNDLE_K3S_DIR,
     BUNDLE_OCI_DIR,
     BUNDLE_SNAPS_DIR,
@@ -33,6 +34,7 @@ from harness.config import (
     PVE_CPUS,
     PVE_GIT_PORT,
     PVE_HOSTNAME,
+    PVE_OCI_REGISTRY_PORT,
     PVE_PASSWORD_FILE,
     PVE_RAM_MB,
     PVE_SUBNET,
@@ -169,6 +171,10 @@ class ProxmoxHarness:
     def airgap_http_base(self) -> str:
         return f"http://{PVE_BRIDGE_IP}:{PVE_GIT_PORT}/airgap"
 
+    @property
+    def oci_registry_addr(self) -> str:
+        return f"{PVE_BRIDGE_IP}:{PVE_OCI_REGISTRY_PORT}"
+
     def start(self) -> None:
         base_qcow2 = BUNDLE_VM_DIR / "pve-base.qcow2"
 
@@ -247,6 +253,10 @@ class ProxmoxHarness:
                 except subprocess.TimeoutExpired:
                     self._qemu_proc.kill()
         self._qemu_proc = None
+        # Clean up large disposable overlay disks from session dir
+        for disk in (self.session_dir / "pve-session.qcow2", self.session_dir / "ceph-osd1.qcow2"):
+            if disk.exists():
+                disk.unlink()
 
     def _ssh_base_args(self) -> list[str]:
         return [
@@ -517,17 +527,20 @@ class ProxmoxHarness:
             systemctl restart mvc-git-http.service
             sleep 1
             ss -tln | grep -q ':{PVE_GIT_PORT}'
+
+            # Enable Proxmox 'import' content on 'local' storage for Terraform disk import_from
+            mkdir -p /var/lib/vz/import
+            pvesm set local --content images,iso,vztmpl,snippets,backup,rootdir,import
             """
         )
         self.pve_ssh(setup_net, timeout=120)
 
     def _stage_airgap_artifacts_on_pve(self) -> None:
-        """Stream all k3s, snap, and OCI image tarballs from the single bundle folder onto Proxmox once."""
+        """Stream k3s, snaps, OCI images, offline manifests, guest import images, and OCI registry onto Proxmox."""
         log.info("Staging airgap binary artifacts onto Proxmox internal HTTP server (/srv/airgap)...")
         bundle_root = BUNDLE_OCI_DIR.parent
-        # Stream a tar pipe over SSH (no extra disk copy on host, fast sequential write)
         tar_proc = subprocess.Popen(
-            ["tar", "-cf", "-", "-C", str(bundle_root), "k3s", "snaps", "oci-images"],
+            ["tar", "-cf", "-", "-C", str(bundle_root), "k3s", "snaps", "oci-images", "manifests"],
             stdout=subprocess.PIPE,
         )
         ssh_proc = subprocess.Popen(
@@ -552,7 +565,51 @@ class ProxmoxHarness:
                 f"Failed to stage airgap artifacts on Proxmox (tar_rc={tar_rc}, ssh_rc={ssh_proc.returncode}): "
                 f"{err.decode('utf-8', errors='replace')} {out.decode('utf-8', errors='replace')}"
             )
-        log.info("Airgap artifacts staged at %s", self.airgap_http_base)
+
+        # Stage guest OS images into Proxmox `local:import` for Terraform `bpg/proxmox` import_from
+        self.pve_scp(BUNDLE_VM_DIR / "fedora-coreos-qemu.qcow2", "/var/lib/vz/import/fedora-coreos.qcow2", cache_key="import-fcos")
+        self.pve_scp(BUNDLE_VM_DIR / "ubuntu-core-24-amd64.img", "/var/lib/vz/import/ubuntu-core-24.raw", cache_key="import-ucore")
+
+        # Install & start airgapped CNCF OCI Distribution v2 registry (for gitless Flux OCIRepository)
+        self.pve_scp(BUNDLE_BIN_DIR / "registry", "/usr/local/bin/registry", cache_key="oci-registry-bin")
+        reg_setup = textwrap.dedent(
+            f"""\
+            set -euxo pipefail
+            chmod +x /usr/local/bin/registry
+            mkdir -p /etc/mvc-registry /var/lib/mvc-registry
+            cat > /etc/mvc-registry/config.yml <<'REGCFG'
+            version: 0.1
+            log:
+              level: warn
+            storage:
+              filesystem:
+                rootdirectory: /var/lib/mvc-registry
+            http:
+              addr: 0.0.0.0:{PVE_OCI_REGISTRY_PORT}
+            REGCFG
+
+            cat > /etc/systemd/system/mvc-oci-registry.service <<'REGUNIT'
+            [Unit]
+            Description=MVC Airgapped OCI Distribution Registry (Gitless Flux)
+            After=network.target
+
+            [Service]
+            Type=simple
+            ExecStart=/usr/local/bin/registry serve /etc/mvc-registry/config.yml
+            Restart=always
+
+            [Install]
+            WantedBy=multi-user.target
+            REGUNIT
+
+            systemctl daemon-reload
+            systemctl restart mvc-oci-registry.service
+            sleep 1
+            curl -fsS http://127.0.0.1:{PVE_OCI_REGISTRY_PORT}/v2/
+            """
+        )
+        self.pve_ssh(reg_setup, timeout=60)
+        log.info("Airgap artifacts staged at %s and OCI registry live at %s", self.airgap_http_base, self.oci_registry_addr)
 
     def _configure_ceph(self) -> None:
         log.info("Initializing Ceph cluster + OSD + RBD pool '%s' on Proxmox VE...", CEPH_POOL_NAME)

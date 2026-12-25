@@ -1,0 +1,7 @@
+#cloud-config
+datasource_list: [NoCloud]
+hostname: ${hostname}
+runcmd:
+  - [sh, -c, "id ${ssh_user} >/dev/null 2>&1 || adduser --extrausers --disabled-password --gecos '' --shell /bin/bash ${ssh_user}"]
+  - [sh, -c, "mkdir -p /home/${ssh_user}/.ssh && printf '%s\n' '${ssh_public_key}' > /home/${ssh_user}/.ssh/authorized_keys && chmod 700 /home/${ssh_user}/.ssh && chmod 600 /home/${ssh_user}/.ssh/authorized_keys && chown -R ${ssh_user}:${ssh_user} /home/${ssh_user}/.ssh"]
+  - [sh, -c, "mkdir -p /etc/sudoers.d && printf '${ssh_user} ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/99-${ssh_user} && chmod 440 /etc/sudoers.d/99-${ssh_user}"]

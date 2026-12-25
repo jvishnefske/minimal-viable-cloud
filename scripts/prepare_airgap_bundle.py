@@ -29,6 +29,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from harness.config import (  # noqa: E402
     APP_OCI_IMAGES,
+    BUNDLE_BIN_DIR,
     BUNDLE_DIR,
     BUNDLE_K3S_DIR,
     BUNDLE_MANIFEST_JSON,
@@ -36,12 +37,14 @@ from harness.config import (  # noqa: E402
     BUNDLE_OCI_DIR,
     BUNDLE_SNAPS_DIR,
     BUNDLE_SSH_DIR,
+    BUNDLE_TF_PLUGINS_DIR,
     BUNDLE_VM_DIR,
     CACHE_DIR,
     K3S_INSTALL_SCRIPT_URL,
     K3S_RELEASE_API,
     MANIFESTS_DIR,
     MICROK8S_SNAP_CHANNEL,
+    OCI_REGISTRY_IMAGE,
     SERVICES_DIR,
 )
 from harness.images import (  # noqa: E402
@@ -323,6 +326,73 @@ def prepare_flux_and_istio_manifests() -> list[str]:
     return sorted(images)
 
 
+def prepare_oci_registry_binary() -> Path:
+    """Extract the static Linux/amd64 CNCF OCI registry binary into airgap-bundle/bin/registry."""
+    BUNDLE_BIN_DIR.mkdir(parents=True, exist_ok=True)
+    reg_bin = BUNDLE_BIN_DIR / "registry"
+    if reg_bin.exists() and reg_bin.stat().st_size > 0:
+        log.info("Using cached static OCI registry binary %s", reg_bin)
+        return reg_bin
+
+    import tarfile
+
+    with tempfile.TemporaryDirectory(prefix="reg_extract_") as td:
+        img_dir = Path(td) / "img"
+        subprocess.run(
+            [
+                "skopeo",
+                "--insecure-policy",
+                "copy",
+                "--override-os",
+                "linux",
+                "--override-arch",
+                "amd64",
+                f"docker://{OCI_REGISTRY_IMAGE}",
+                f"dir:{img_dir}",
+            ],
+            check=True,
+        )
+        m = json.loads((img_dir / "manifest.json").read_text(encoding="utf-8"))
+        for layer in m["layers"]:
+            digest = layer["digest"].split(":", 1)[1]
+            p = img_dir / digest
+            try:
+                with tarfile.open(p) as tf:
+                    for mem in tf.getmembers():
+                        if mem.name.endswith("bin/registry"):
+                            f = tf.extractfile(mem)
+                            assert f is not None
+                            reg_bin.write_bytes(f.read())
+                            os.chmod(reg_bin, 0o755)
+                            log.info("Extracted static OCI registry binary -> %s", reg_bin)
+                            return reg_bin
+            except tarfile.TarError:
+                continue
+    raise RuntimeError(f"Could not find bin/registry inside {OCI_REGISTRY_IMAGE}")
+
+
+def prepare_terraform_providers() -> Path:
+    """Mirror Terraform/OpenTofu providers into airgap-bundle/terraform-plugins/ for offline init."""
+    src_env = os.environ.get("NIX_TF_PROVIDERS")
+    if src_env:
+        src_root = Path(src_env) / "libexec" / "terraform-providers" / "registry.terraform.io"
+        if src_root.exists():
+            if BUNDLE_TF_PLUGINS_DIR.exists():
+                shutil.rmtree(BUNDLE_TF_PLUGINS_DIR)
+            for reg_host in ("registry.terraform.io", "registry.opentofu.org"):
+                shutil.copytree(src_root, BUNDLE_TF_PLUGINS_DIR / reg_host, symlinks=False)
+            log.info("Mirrored Terraform/OpenTofu providers from Nix store into %s", BUNDLE_TF_PLUGINS_DIR)
+            return BUNDLE_TF_PLUGINS_DIR
+
+    BUNDLE_TF_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["tofu", "providers", "mirror", "-platform=linux_amd64", str(BUNDLE_TF_PLUGINS_DIR)],
+        cwd=str(REPO_ROOT / "iac" / "terraform"),
+        check=True,
+    )
+    return BUNDLE_TF_PLUGINS_DIR
+
+
 def main() -> int:
     skip_pve = "--skip-pve" in sys.argv
     for d in (
@@ -333,6 +403,7 @@ def main() -> int:
         BUNDLE_OCI_DIR,
         BUNDLE_MANIFESTS_DIR,
         BUNDLE_SSH_DIR,
+        BUNDLE_BIN_DIR,
     ):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -389,6 +460,10 @@ def main() -> int:
         tar_path = skopeo_pull_tar(img, BUNDLE_OCI_DIR)
         oci_files.append(tar_path.name)
 
+    # 8. Static CNCF OCI registry binary (for gitless Flux OCIRepository) & Terraform providers
+    prepare_oci_registry_binary()
+    prepare_terraform_providers()
+
     manifest = {
         "bundle_dir": str(BUNDLE_DIR),
         "k3s": k3s_meta,
@@ -401,6 +476,8 @@ def main() -> int:
             "fedora-coreos-qemu.qcow2",
             "ubuntu-core-24-amd64.img",
         ],
+        "registry_bin": "bin/registry",
+        "terraform_plugins_dir": "terraform-plugins",
     }
     BUNDLE_MANIFEST_JSON.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     log.info("Airgap bundle ready in %s!", BUNDLE_DIR)
