@@ -1,0 +1,82 @@
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: mvc-strict-mtls
+  namespace: mvc
+spec:
+  mtls:
+    mode: STRICT
+---
+apiVersion: telemetry.istio.io/v1
+kind: Telemetry
+metadata:
+  name: mvc-otel-tracing
+  namespace: mvc
+spec:
+  tracing:
+    - providers:
+        - name: otel-tempo
+      randomSamplingPercentage: 100.0
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: tempo
+  namespace: mvc
+spec:
+  host: tempo.mvc.svc.cluster.local
+  trafficPolicy:
+    tls:
+      mode: DISABLE
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: time-server
+  namespace: mvc
+spec:
+  host: time-server.mvc.svc.cluster.local
+  trafficPolicy:
+    tls:
+      mode: ISTIO_MUTUAL
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: time-server
+  namespace: mvc
+spec:
+  hosts:
+    - time-server.mvc.svc.cluster.local
+  http:
+    - route:
+        - destination:
+            host: time-server.mvc.svc.cluster.local
+            port:
+              number: 8080
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: time-interval-server
+  namespace: mvc
+spec:
+  host: time-interval-server.mvc.svc.cluster.local
+  trafficPolicy:
+    tls:
+      mode: ISTIO_MUTUAL
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: time-interval-server
+  namespace: mvc
+spec:
+  hosts:
+    - time-interval-server.mvc.svc.cluster.local
+  http:
+    - route:
+        - destination:
+            host: time-interval-server.mvc.svc.cluster.local
+            port:
+              number: 8081

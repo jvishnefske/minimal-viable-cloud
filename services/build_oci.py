@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Build Connect RPC Go binaries and package them into a Docker/OCI image tarball
+without requiring a running Docker daemon.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+IMAGE_REPO = "docker.io/library/mvc-time-services"
+IMAGE_TAG = "latest"
+IMAGE_REF = f"{IMAGE_REPO}:{IMAGE_TAG}"
+
+
+def run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> None:
+    print(f"+ {' '.join(cmd)}", flush=True)
+    subprocess.run(cmd, cwd=str(cwd), env=env, check=True)
+
+
+def generate_proto(services_dir: Path) -> None:
+    gen_dir = services_dir / "gen"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    proto_dir = services_dir / "proto"
+    proto_files = sorted(str(p.relative_to(proto_dir)) for p in proto_dir.rglob("*.proto"))
+    run(
+        [
+            "protoc",
+            f"-I{proto_dir}",
+            f"--go_out={gen_dir}",
+            "--go_opt=paths=source_relative",
+            f"--connect-go_out={gen_dir}",
+            "--connect-go_opt=paths=source_relative",
+            *proto_files,
+        ],
+        cwd=services_dir,
+    )
+
+
+def build_binaries(services_dir: Path, out_bin_dir: Path) -> list[Path]:
+    out_bin_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env.update({"CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64"})
+
+    binaries: list[Path] = []
+    for name in ("time-server", "time-interval-server", "time-interval-client"):
+        target = out_bin_dir / name
+        run(
+            ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(target), f"./cmd/{name}"],
+            cwd=services_dir,
+            env=env,
+        )
+        binaries.append(target)
+    return binaries
+
+
+def build_docker_archive(binaries: list[Path], out_tar: Path) -> Path:
+    """Create a valid docker-save archive loadable by `ctr images import`."""
+    layer_buf = io.BytesIO()
+    with tarfile.open(fileobj=layer_buf, mode="w") as ltar:
+        for d in ("usr", "usr/local", "usr/local/bin"):
+            ti = tarfile.TarInfo(name=d)
+            ti.type = tarfile.DIRTYPE
+            ti.mode = 0o755
+            ti.uid = 0
+            ti.gid = 0
+            ti.mtime = 0
+            ltar.addfile(ti)
+
+        for bin_path in binaries:
+            data = bin_path.read_bytes()
+            ti = tarfile.TarInfo(name=f"usr/local/bin/{bin_path.name}")
+            ti.size = len(data)
+            ti.mode = 0o755
+            ti.uid = 0
+            ti.gid = 0
+            ti.mtime = 0
+            ltar.addfile(ti, io.BytesIO(data))
+
+    layer_bytes = layer_buf.getvalue()
+    layer_sha = hashlib.sha256(layer_bytes).hexdigest()
+    layer_filename = f"blobs/sha256/{layer_sha}"
+
+    config = {
+        "architecture": "amd64",
+        "os": "linux",
+        "created": "2026-01-01T00:00:00Z",
+        "config": {
+            "Env": ["PATH=/usr/local/bin:/usr/bin:/bin"],
+            "Entrypoint": ["/usr/local/bin/time-server"],
+        },
+        "rootfs": {
+            "type": "layers",
+            "diff_ids": [f"sha256:{layer_sha}"],
+        },
+    }
+    config_bytes = json.dumps(config, separators=(",", ":")).encode("utf-8")
+    config_sha = hashlib.sha256(config_bytes).hexdigest()
+    config_filename = f"{config_sha}.json"
+
+    manifest = [
+        {
+            "Config": config_filename,
+            "RepoTags": [IMAGE_REF],
+            "Layers": [layer_filename],
+        }
+    ]
+    manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+
+    out_tar.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(out_tar, mode="w") as otar:
+        for name, payload in (
+            (layer_filename, layer_bytes),
+            (config_filename, config_bytes),
+            ("manifest.json", manifest_bytes),
+        ):
+            ti = tarfile.TarInfo(name=name)
+            ti.size = len(payload)
+            ti.mode = 0o644
+            ti.mtime = 0
+            otar.addfile(ti, io.BytesIO(payload))
+
+    print(f"Built OCI image archive {out_tar} ({out_tar.stat().st_size / (1024*1024):.1f} MiB) -> {IMAGE_REF}")
+    return out_tar
+
+
+def main() -> int:
+    services_dir = Path(__file__).resolve().parent
+    repo_root = services_dir.parent
+    out_tar = Path(sys.argv[1]) if len(sys.argv) > 1 else repo_root / ".cache" / "mvc-time-services.tar"
+    out_bin = repo_root / ".cache" / "bin"
+
+    generate_proto(services_dir)
+    binaries = build_binaries(services_dir, out_bin)
+    build_docker_archive(binaries, out_tar)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

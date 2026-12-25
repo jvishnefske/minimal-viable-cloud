@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Prepare the single self-contained airgap bundle folder (`airgap-bundle/`).
+
+Run this script ONCE while online. Afterward, `pytest` runs completely airgapped
+using ONLY files inside `airgap-bundle/` (with QEMU `restrict=on` blocking all
+external internet access from Proxmox VE, Fedora CoreOS, and Ubuntu Core).
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+from pathlib import Path
+
+import requests
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from harness.config import (  # noqa: E402
+    APP_OCI_IMAGES,
+    BUNDLE_DIR,
+    BUNDLE_K3S_DIR,
+    BUNDLE_MANIFEST_JSON,
+    BUNDLE_MANIFESTS_DIR,
+    BUNDLE_OCI_DIR,
+    BUNDLE_SNAPS_DIR,
+    BUNDLE_SSH_DIR,
+    BUNDLE_VM_DIR,
+    CACHE_DIR,
+    K3S_INSTALL_SCRIPT_URL,
+    K3S_RELEASE_API,
+    MANIFESTS_DIR,
+    MICROK8S_SNAP_CHANNEL,
+    SERVICES_DIR,
+)
+from harness.images import (  # noqa: E402
+    download_file,
+    ensure_fedora_coreos_image,
+    ensure_pve_base_image,
+    ensure_ssh_keypair,
+    ensure_ubuntu_core_image,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("prepare_airgap")
+
+SNAP_HEADERS = {"Snap-Device-Series": "16"}
+ASSERT_HEADERS = {"Snap-Device-Series": "16", "Accept": "application/x.ubuntu.assertion"}
+
+
+def _safe_tar_name(image_ref: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "_", image_ref) + ".tar"
+
+
+def _normalize_image_ref(ref: str) -> str:
+    """Ensure image reference has an explicit registry prefix for containerd/skopeo consistency."""
+    ref = ref.strip().strip('"').strip("'")
+    first = ref.split("/", 1)[0]
+    if "/" not in ref:
+        return f"docker.io/library/{ref}"
+    if "." not in first and ":" not in first and first != "localhost":
+        return f"docker.io/{ref}"
+    return ref
+
+
+def skopeo_pull_tar(image_ref: str, out_dir: Path) -> Path:
+    """Download a remote linux/amd64 container image into a docker-archive tarball via skopeo."""
+    norm = _normalize_image_ref(image_ref)
+    dest = out_dir / _safe_tar_name(norm)
+    if dest.exists() and dest.stat().st_size > 0:
+        log.info("Using cached OCI tarball %s", dest.name)
+        return dest
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(".tar.part")
+    if tmp.exists():
+        tmp.unlink()
+
+    log.info("Pulling OCI image %s -> %s", norm, dest.name)
+    subprocess.run(
+        [
+            "skopeo",
+            "--insecure-policy",
+            "copy",
+            "--override-os",
+            "linux",
+            "--override-arch",
+            "amd64",
+            f"docker://{norm}",
+            f"docker-archive:{tmp}:{norm}",
+        ],
+        check=True,
+    )
+    tmp.rename(dest)
+    return dest
+
+
+def prepare_k3s_airgap() -> dict[str, str]:
+    BUNDLE_K3S_DIR.mkdir(parents=True, exist_ok=True)
+    k3s_bin = BUNDLE_K3S_DIR / "k3s"
+    k3s_script = BUNDLE_K3S_DIR / "k3s-install.sh"
+    k3s_images = BUNDLE_K3S_DIR / "k3s-airgap-images-amd64.tar.zst"
+    ver_file = BUNDLE_K3S_DIR / "version.txt"
+
+    if k3s_bin.exists() and k3s_script.exists() and k3s_images.exists() and ver_file.exists():
+        ver = ver_file.read_text(encoding="utf-8").strip()
+        log.info("Using cached k3s airgap bundle (%s)", ver)
+        return {"version": ver}
+
+    log.info("Resolving latest k3s release from GitHub...")
+    rel = requests.get(K3S_RELEASE_API, timeout=30)
+    rel.raise_for_status()
+    tag = rel.json()["tag_name"]
+    tag_enc = urllib.parse.quote(tag, safe="")
+    base_url = f"https://github.com/k3s-io/k3s/releases/download/{tag_enc}"
+
+    download_file(f"{base_url}/k3s", k3s_bin)
+    os.chmod(k3s_bin, 0o755)
+    download_file(f"{base_url}/k3s-airgap-images-amd64.tar.zst", k3s_images)
+    download_file(K3S_INSTALL_SCRIPT_URL, k3s_script)
+    os.chmod(k3s_script, 0o755)
+    ver_file.write_text(tag + "\n", encoding="utf-8")
+    log.info("Prepared k3s %s airgap artifacts in %s", tag, BUNDLE_K3S_DIR)
+    return {"version": tag}
+
+
+def download_snap_with_assertions(snap_name: str, channel: str, out_dir: Path) -> tuple[Path, Path, dict]:
+    """Download a snap binary and its full signed assertion chain (account-key + snap-declaration + snap-revision)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    snap_path = out_dir / f"{snap_name}.snap"
+    assert_path = out_dir / f"{snap_name}.assert"
+    meta_path = out_dir / f"{snap_name}.meta.json"
+
+    if snap_path.exists() and assert_path.exists() and meta_path.exists():
+        log.info("Using cached snap %s (%s)", snap_name, channel)
+        return snap_path, assert_path, json.loads(meta_path.read_text(encoding="utf-8"))
+
+    log.info("Fetching Snap Store metadata for %s (%s)...", snap_name, channel)
+    info = requests.get(
+        f"https://api.snapcraft.io/v2/snaps/info/{snap_name}",
+        headers=SNAP_HEADERS,
+        timeout=30,
+    )
+    info.raise_for_status()
+    data = info.json()
+    snap_id = data["snap-id"]
+
+    entry = next(
+        (
+            c
+            for c in data.get("channel-map", [])
+            if c["channel"]["architecture"] == "amd64"
+            and c["channel"]["name"] in (channel, channel.removeprefix("latest/"))
+        ),
+        None,
+    )
+    if entry is None:
+        raise RuntimeError(f"Could not find snap {snap_name} channel {channel} for amd64")
+
+    dl_url = entry["download"]["url"]
+    sha_hex = entry["download"]["sha3-384"]
+    sha_b64 = base64.urlsafe_b64encode(bytes.fromhex(sha_hex)).rstrip(b"=").decode("ascii")
+
+    download_file(dl_url, snap_path)
+
+    # Fetch assertions: snap-revision, snap-declaration, and their signing account-keys
+    rev_r = requests.get(
+        f"https://api.snapcraft.io/v2/assertions/snap-revision/{sha_b64}",
+        headers=ASSERT_HEADERS,
+        timeout=30,
+    )
+    rev_r.raise_for_status()
+    decl_r = requests.get(
+        f"https://api.snapcraft.io/v2/assertions/snap-declaration/16/{snap_id}",
+        headers=ASSERT_HEADERS,
+        timeout=30,
+    )
+    decl_r.raise_for_status()
+
+    assertions: list[str] = []
+    seen_keys: set[str] = set()
+    for txt in (decl_r.text, rev_r.text):
+        for line in txt.splitlines():
+            if line.startswith("sign-key-sha3-384:"):
+                key_id = line.split(":", 1)[1].strip()
+                if key_id not in seen_keys:
+                    seen_keys.add(key_id)
+                    key_r = requests.get(
+                        f"https://api.snapcraft.io/v2/assertions/account-key/{key_id}",
+                        headers=ASSERT_HEADERS,
+                        timeout=30,
+                    )
+                    key_r.raise_for_status()
+                    assertions.append(key_r.text.strip())
+
+    # Order: account-key(s) first, then snap-declaration, then snap-revision
+    assertions.append(decl_r.text.strip())
+    assertions.append(rev_r.text.strip())
+    assert_path.write_text("\n\n".join(assertions) + "\n", encoding="utf-8")
+
+    meta = {
+        "name": snap_name,
+        "channel": channel,
+        "version": entry["version"],
+        "revision": entry["revision"],
+        "snap_id": snap_id,
+    }
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    log.info("Saved snap %s rev %s + assertions to %s", snap_name, entry["revision"], out_dir)
+    return snap_path, assert_path, meta
+
+
+def inspect_microk8s_snap(snap_path: Path) -> tuple[str | None, list[str]]:
+    """Inspect microk8s.snap with unsquashfs to find its base snap and all container images it requires."""
+    with tempfile.TemporaryDirectory(prefix="mk8s_inspect_") as td:
+        td_path = Path(td)
+        # Extract meta/snap.yaml
+        snap_yaml_raw = subprocess.run(
+            ["unsquashfs", "-cat", str(snap_path), "meta/snap.yaml"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        snap_meta = yaml.safe_load(snap_yaml_raw) or {}
+        base_snap = snap_meta.get("base")
+        log.info("microk8s.snap declared base snap: %s", base_snap)
+
+        # Extract manifests & containerd configs to discover exact container images
+        subprocess.run(
+            [
+                "unsquashfs",
+                "-f",
+                "-d",
+                str(td_path / "sq"),
+                str(snap_path),
+                "default-args/containerd-template.toml",
+                "addons/core/addons/dns/coredns.yaml",
+                "upgrade-scripts/000-switch-to-calico/resources/calico.yaml",
+            ],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        images: set[str] = set()
+        img_patterns = [
+            re.compile(r'image:\s*["\']?([a-zA-Z0-9._/-]+:[a-zA-Z0-9._-]+)["\']?'),
+            re.compile(r'sandbox_image\s*=\s*["\']([a-zA-Z0-9._/-]+:[a-zA-Z0-9._-]+)["\']'),
+        ]
+        for p in (td_path / "sq").rglob("*"):
+            if not p.is_file():
+                continue
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            for pat in img_patterns:
+                for m in pat.findall(txt):
+                    if "$" in m or "{" in m:
+                        continue
+                    images.add(m)
+
+        sorted_images = sorted(images)
+        log.info("Discovered MicroK8s required container images: %s", sorted_images)
+        return base_snap, sorted_images
+
+
+def prepare_flux_and_istio_manifests() -> list[str]:
+    """Export Flux and Istio installation manifests and return all required container image refs."""
+    BUNDLE_MANIFESTS_DIR.mkdir(parents=True, exist_ok=True)
+    images: set[str] = set()
+
+    # 1. Export minimal Flux CD install manifest
+    flux_yaml_path = BUNDLE_MANIFESTS_DIR / "flux-install.yaml"
+    flux_raw = subprocess.run(
+        [
+            "flux",
+            "install",
+            "--components=source-controller,kustomize-controller",
+            "--network-policy=false",
+            "--export",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    # Force imagePullPolicy: IfNotPresent so airgapped clusters use pre-loaded images
+    flux_fixed = flux_raw.replace("imagePullPolicy: Always", "imagePullPolicy: IfNotPresent")
+    flux_yaml_path.write_text(flux_fixed, encoding="utf-8")
+    for m in re.findall(r"^\s*image:\s*(\S+)", flux_fixed, flags=re.MULTILINE):
+        images.add(m.strip('"').strip("'"))
+
+    # 2. Generate minimal Istio install manifest from manifests/istio-operator.yaml
+    istio_yaml_path = BUNDLE_MANIFESTS_DIR / "istio-install.yaml"
+    istio_raw = subprocess.run(
+        ["istioctl", "manifest", "generate", "-f", str(MANIFESTS_DIR / "istio-operator.yaml")],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    istio_ns = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: istio-system\n---\n"
+    istio_full = istio_ns + istio_raw
+    istio_yaml_path.write_text(istio_full, encoding="utf-8")
+
+    # Extract pilot image and derive matching proxyv2 image
+    pilot_imgs = re.findall(r"image:\s*(docker\.io/istio/pilot:[^\s\"']+)", istio_full)
+    if not pilot_imgs:
+        raise RuntimeError("Could not detect istio/pilot image from istioctl manifest generate output")
+    for pimg in pilot_imgs:
+        images.add(pimg)
+        tag = pimg.split(":", 1)[1]
+        images.add(f"docker.io/istio/proxyv2:{tag}")
+
+    log.info("Prepared Flux & Istio offline manifests; required images: %s", sorted(images))
+    return sorted(images)
+
+
+def main() -> int:
+    skip_pve = "--skip-pve" in sys.argv
+    for d in (
+        BUNDLE_DIR,
+        BUNDLE_VM_DIR,
+        BUNDLE_K3S_DIR,
+        BUNDLE_SNAPS_DIR,
+        BUNDLE_OCI_DIR,
+        BUNDLE_MANIFESTS_DIR,
+        BUNDLE_SSH_DIR,
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # 1. SSH keypair inside bundle
+    ssh_priv, ssh_pub = ensure_ssh_keypair(BUNDLE_SSH_DIR)
+
+    # 2. Reuse already-baked PVE base image from legacy .cache/ if present, otherwise bake it
+    legacy_pve = CACHE_DIR / "pve-base.qcow2"
+    legacy_ready = CACHE_DIR / "pve-base.v1.ready"
+    bundle_pve = BUNDLE_VM_DIR / "pve-base.qcow2"
+    bundle_pve_ready = BUNDLE_VM_DIR / "pve-base.v1.ready"
+    if not skip_pve and not (bundle_pve.exists() and bundle_pve_ready.exists()):
+        if legacy_pve.exists() and legacy_ready.exists():
+            log.info("Moving already-baked Proxmox base image from %s -> %s", legacy_pve, bundle_pve)
+            shutil.move(str(legacy_pve), str(bundle_pve))
+            shutil.copy2(str(legacy_ready), str(bundle_pve_ready))
+            # Also reuse SSH keypair that was baked into pve-base.qcow2!
+            legacy_ssh = CACHE_DIR / "ssh"
+            if (legacy_ssh / "id_ed25519").exists():
+                shutil.copy2(legacy_ssh / "id_ed25519", BUNDLE_SSH_DIR / "id_ed25519")
+                shutil.copy2(legacy_ssh / "id_ed25519.pub", BUNDLE_SSH_DIR / "id_ed25519.pub")
+                os.chmod(BUNDLE_SSH_DIR / "id_ed25519", 0o600)
+                ssh_priv, ssh_pub = ensure_ssh_keypair(BUNDLE_SSH_DIR)
+        else:
+            ensure_pve_base_image(ssh_priv, ssh_pub, out_dir=BUNDLE_VM_DIR)
+
+    # 3. Guest VM base images (Fedora CoreOS & Ubuntu Core 24)
+    ensure_fedora_coreos_image(out_dir=BUNDLE_VM_DIR)
+    ensure_ubuntu_core_image(out_dir=BUNDLE_VM_DIR)
+
+    # 4. Build our Connect RPC Go services OCI tarball directly into bundle
+    svc_tar = BUNDLE_OCI_DIR / "mvc-time-services.tar"
+    subprocess.run([sys.executable, str(SERVICES_DIR / "build_oci.py"), str(svc_tar)], check=True)
+
+    # 5. k3s airgap binary, install script, and system images
+    k3s_meta = prepare_k3s_airgap()
+
+    # 6. MicroK8s strict snap + signed assertions + any base snap + its required container images
+    mk8s_snap, _, mk8s_meta = download_snap_with_assertions("microk8s", MICROK8S_SNAP_CHANNEL, BUNDLE_SNAPS_DIR)
+    base_snap, mk8s_images = inspect_microk8s_snap(mk8s_snap)
+    snap_order: list[str] = []
+    # core24 is already seeded on Ubuntu Core 24; bundle any other base snap (e.g. core20/core22)
+    if base_snap and base_snap != "core24":
+        download_snap_with_assertions(base_snap, "latest/stable", BUNDLE_SNAPS_DIR)
+        snap_order.append(base_snap)
+    snap_order.append("microk8s")
+
+    # 7. Flux & Istio offline manifests + all OCI images
+    infra_images = prepare_flux_and_istio_manifests()
+
+    all_remote_images = sorted(set(APP_OCI_IMAGES) | set(infra_images) | set(mk8s_images))
+    oci_files = [svc_tar.name]
+    for img in all_remote_images:
+        tar_path = skopeo_pull_tar(img, BUNDLE_OCI_DIR)
+        oci_files.append(tar_path.name)
+
+    manifest = {
+        "bundle_dir": str(BUNDLE_DIR),
+        "k3s": k3s_meta,
+        "microk8s": mk8s_meta,
+        "snap_install_order": snap_order,
+        "oci_images": sorted(set(oci_files)),
+        "remote_image_refs": all_remote_images,
+        "vm_images": [
+            "pve-base.qcow2",
+            "fedora-coreos-qemu.qcow2",
+            "ubuntu-core-24-amd64.img",
+        ],
+    }
+    BUNDLE_MANIFEST_JSON.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    log.info("Airgap bundle ready in %s!", BUNDLE_DIR)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: time-interval-client
+  namespace: mvc
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: time-interval-client
+  template:
+    metadata:
+      labels:
+        app: time-interval-client
+    spec:
+      containers:
+        - name: time-interval-client
+          image: docker.io/library/mvc-time-services:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/time-interval-client"]
+          env:
+            - name: TIME_INTERVAL_SERVER_URL
+              value: "http://time-interval-server.mvc.svc.cluster.local:8081"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "tempo.mvc.svc.cluster.local:4318"
+            - name: INTERVAL_DELAY_MS
+              value: "75"
+            - name: POLL_INTERVAL_MS
+              value: "3000"
+            - name: OS_DISTRO
+              value: "unknown"

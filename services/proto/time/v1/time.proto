@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package time.v1;
+
+option go_package = "github.com/minimal-viable-cloud/services/gen/time/v1;timev1";
+
+import "google/protobuf/timestamp.proto";
+
+message GetTimeRequest {}
+
+message GetTimeResponse {
+  google.protobuf.Timestamp current_time = 1;
+  string os_distro = 2;
+  string hostname = 3;
+}
+
+service TimeService {
+  rpc GetTime(GetTimeRequest) returns (GetTimeResponse);
+}
