@@ -13,7 +13,13 @@ import pytest
 
 from harness.config import GUEST_FEDORA
 from harness.observability import extract_trace_details, trace_matches_istio_and_rpc, wait_for_otel_trace
-from harness.proxmox import _write_secret_file
+from harness.proxmox import ProxmoxHarness, _write_secret_file
+from services.build_oci import (
+    IMAGE_REF,
+    SERVICE_IMAGE_TAR,
+    build_docker_archive,
+    read_docker_archive_repo_tags,
+)
 from tests.iac_helpers import assert_istio_sidecars_ready, build_tf_vars, rewrite_kubeconfig_server
 
 
@@ -252,6 +258,56 @@ def test_butane_compile_helper() -> None:
     ign = json.loads(out["ignition_json"])
     assert ign["ignition"]["version"].startswith("3.")
     assert ign["passwd"]["users"][0]["name"] == "core"
+
+
+@pytest.mark.unit
+def test_build_docker_archive_and_read_repo_tags(tmp_path: Path) -> None:
+    import tarfile
+
+    fake_bin = tmp_path / "time-server"
+    fake_bin.write_bytes(b"#!/bin/sh\n")
+    out_tar = tmp_path / SERVICE_IMAGE_TAR
+    build_docker_archive([fake_bin], out_tar)
+    assert read_docker_archive_repo_tags(out_tar) == {IMAGE_REF}
+
+    empty_tar = tmp_path / "empty.tar"
+    with tarfile.open(empty_tar, mode="w"):
+        pass
+    with pytest.raises(ValueError, match="missing manifest.json"):
+        read_docker_archive_repo_tags(empty_tar)
+
+
+@pytest.mark.unit
+def test_prepare_session_service_image_validates_repo_tag(tmp_path: Path) -> None:
+    import io
+    import tarfile
+
+    harness = object.__new__(ProxmoxHarness)
+    harness.session_dir = tmp_path
+
+    def write_tar_with_tag(tag: str):
+        def _fake_build(out_tar: Path, **_kwargs: object) -> Path:
+            payload = json.dumps([{"Config": "cfg.json", "RepoTags": [tag], "Layers": []}]).encode("utf-8")
+            with tarfile.open(out_tar, mode="w") as tf:
+                ti = tarfile.TarInfo(name="manifest.json")
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+            return out_tar
+
+        return _fake_build
+
+    with patch("harness.proxmox.build_service_image_tar", side_effect=write_tar_with_tag(IMAGE_REF)):
+        built = harness._prepare_session_service_image()
+        assert built == tmp_path / SERVICE_IMAGE_TAR
+
+    with (
+        patch(
+            "harness.proxmox.build_service_image_tar",
+            side_effect=write_tar_with_tag("docker.io/library/mvc-time-services:latest"),
+        ),
+        pytest.raises(RuntimeError, match=f"missing expected ref {IMAGE_REF}"),
+    ):
+        harness._prepare_session_service_image()
 
 
 def test_pinned_session_accepts_only_the_pinned_cert(tmp_path) -> None:

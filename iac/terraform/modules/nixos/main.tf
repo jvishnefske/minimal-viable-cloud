@@ -140,12 +140,18 @@ resource "null_resource" "k3s_bootstrap" {
           case "$img" in
             *calico*|*coredns*|*pause*) continue ;;
           esac
+          imported=0
           for attempt in 1 2 3; do
             if curl -fsSL --cacert /tmp/airgap-ca.pem "${var.airgap_http_base}/oci-images/$img" | sudo k3s ctr images import -; then
+              imported=1
               break
             fi
             sleep 3
           done
+          if [ "$imported" -ne 1 ]; then
+            echo "Failed to import OCI image $img after 3 attempts" >&2
+            exit 1
+          fi
         done
 REMOTE
     EOT

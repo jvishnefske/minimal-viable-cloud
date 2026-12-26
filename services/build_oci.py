@@ -15,9 +15,10 @@ import tarfile
 from pathlib import Path
 
 IMAGE_REPO = "docker.io/library/mvc-time-services"
-# Keep in step with manifests/base/*.yaml; tests/test_unit_helpers.py checks they match.
+# Keep in step with manifests/base/*.yaml; tests/test_security_helpers.py checks they match.
 IMAGE_TAG = "0.1.0"
 IMAGE_REF = f"{IMAGE_REPO}:{IMAGE_TAG}"
+SERVICE_IMAGE_TAR = "mvc-time-services.tar"
 
 
 def run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> None:
@@ -131,6 +132,44 @@ def build_docker_archive(binaries: list[Path], out_tar: Path) -> Path:
     return out_tar
 
 
+def read_docker_archive_repo_tags(tar_path: Path) -> set[str]:
+    """Return every RepoTags entry declared in a docker-save archive's manifest.json."""
+    with tarfile.open(tar_path, mode="r") as tf:
+        try:
+            member = tf.extractfile("manifest.json")
+        except KeyError as exc:
+            raise ValueError(f"OCI archive {tar_path} is missing manifest.json") from exc
+        if member is None:
+            raise ValueError(f"OCI archive {tar_path} has unreadable manifest.json")
+        manifest = json.loads(member.read().decode("utf-8"))
+    if not isinstance(manifest, list):
+        raise ValueError(f"OCI archive {tar_path} manifest.json is not a list")
+    tags: set[str] = set()
+    for entry in manifest:
+        if isinstance(entry, dict):
+            for tag in entry.get("RepoTags") or []:
+                if isinstance(tag, str):
+                    tags.add(tag)
+    return tags
+
+
+def build_service_image_tar(
+    out_tar: Path,
+    *,
+    services_dir: Path | None = None,
+    bin_dir: Path | None = None,
+    regen_proto: bool = False,
+) -> Path:
+    """Compile the Connect RPC Go binaries and package them into a docker-save tar tagged with IMAGE_REF."""
+    svc_dir = services_dir or Path(__file__).resolve().parent
+    out_bin = bin_dir or (svc_dir.parent / ".cache" / "bin")
+    gen_files = list((svc_dir / "gen").rglob("*.go"))
+    if regen_proto or not gen_files:
+        generate_proto(svc_dir)
+    binaries = build_binaries(svc_dir, out_bin)
+    return build_docker_archive(binaries, out_tar)
+
+
 def confine_output(requested: str, allowed_bases: list[str]) -> Path:
     """Resolve a user-supplied output path and require a `.tar` file inside one of allowed_bases."""
     real = os.path.realpath(requested)
@@ -166,12 +205,7 @@ def main() -> int:
     else:
         out_tar = repo_root / ".cache" / "mvc-time-services.tar"
     out_bin = repo_root / ".cache" / "bin"
-
-    gen_files = list((services_dir / "gen").rglob("*.go"))
-    if regen_proto or not gen_files:
-        generate_proto(services_dir)
-    binaries = build_binaries(services_dir, out_bin)
-    build_docker_archive(binaries, out_tar)
+    build_service_image_tar(out_tar, services_dir=services_dir, bin_dir=out_bin, regen_proto=regen_proto)
     return 0
 
 
