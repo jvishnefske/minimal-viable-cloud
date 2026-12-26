@@ -9,6 +9,7 @@ DHCP lease assignment or user-space boot / SSH / login markers appear.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import os
 import re
 import selectors
@@ -16,12 +17,65 @@ import shlex
 import subprocess
 import textwrap
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 
 _BOOT_TRIGGER_RE = re.compile(
     r"(login:|OpenSSH|sshd|ssh\.service|cloud-init|Multi-User|Reached target|k3s|snapd|systemd-networkd)",
     re.IGNORECASE,
 )
+_HOST_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?$")
+_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+
+
+@dataclass(frozen=True)
+class _WaitConfig:
+    pve_host: str
+    pve_port: int
+    ssh_key: str
+    vm_id: int
+    vm_ip: str
+    user: str
+    timeout: float
+
+
+def _validate_host(raw: str) -> str:
+    try:
+        return str(ipaddress.ip_address(raw))
+    except ValueError:
+        pass
+    if not _HOST_RE.fullmatch(raw):
+        raise ValueError(f"Invalid Proxmox host: {raw!r}")
+    return raw
+
+
+def _validate_ip(raw: str) -> str:
+    return str(ipaddress.ip_address(raw))
+
+
+def _validate_port(raw: int) -> int:
+    if not 1 <= raw <= 65535:
+        raise ValueError(f"Invalid TCP port: {raw}")
+    return raw
+
+
+def _validate_vm_id(raw: int) -> int:
+    if not 100 <= raw <= 999_999_999:
+        raise ValueError(f"Invalid Proxmox VM ID: {raw}")
+    return raw
+
+
+def _validate_user(raw: str) -> str:
+    if not _USER_RE.fullmatch(raw):
+        raise ValueError(f"Invalid SSH user: {raw!r}")
+    return raw
+
+
+def _validate_ssh_key(raw: str) -> str:
+    resolved = os.path.realpath(raw)
+    if resolved.startswith("-") or not os.path.isfile(resolved):
+        raise ValueError(f"Invalid SSH key path: {raw!r}")
+    return resolved
 
 
 def _ssh_base_args(ssh_key: str) -> list[str]:
@@ -46,27 +100,21 @@ def _ssh_base_args(ssh_key: str) -> list[str]:
 
 
 def _proxy_command(pve_host: str, pve_port: int, ssh_key: str) -> str:
-    base = " ".join(_ssh_base_args(ssh_key))
-    return f"ssh {base} -p {pve_port} -W %h:%p root@{pve_host}"
+    quoted = [shlex.quote(arg) for arg in _ssh_base_args(ssh_key)]
+    return f"ssh {' '.join(quoted)} -p {int(pve_port)} -W %h:%p -- root@{shlex.quote(pve_host)}"
 
 
-def _probe_guest_ssh(
-    *,
-    pve_host: str,
-    pve_port: int,
-    ssh_key: str,
-    user: str,
-    vm_ip: str,
-) -> bool:
-    proxy = _proxy_command(pve_host, pve_port, ssh_key)
+def _probe_guest_ssh(cfg: _WaitConfig) -> bool:
+    proxy = _proxy_command(cfg.pve_host, cfg.pve_port, cfg.ssh_key)
     try:
         res = subprocess.run(
             [
                 "ssh",
-                *_ssh_base_args(ssh_key),
+                *_ssh_base_args(cfg.ssh_key),
                 "-o",
                 f"ProxyCommand={proxy}",
-                f"{user}@{vm_ip}",
+                "--",
+                f"{cfg.user}@{cfg.vm_ip}",
                 "echo ready",
             ],
             capture_output=True,
@@ -78,13 +126,14 @@ def _probe_guest_ssh(
         return False
 
 
-def _remote_event_mux_script(vm_id: int, vm_ip: str) -> str:
+def _remote_event_mux_script(vm_id: int) -> str:
     """Python snippet run on Proxmox that multiplexes VM serial0 + dnsmasq journal onto stdout."""
+    safe_vm_id = _validate_vm_id(vm_id)
     return textwrap.dedent(
         f"""\
         import os, selectors, socket, subprocess, sys
         sel = selectors.DefaultSelector()
-        sock_path = "/var/run/qemu-server/{vm_id}.serial0"
+        sock_path = "/var/run/qemu-server/{safe_vm_id}.serial0"
         serial_sock = None
         if os.path.exists(sock_path):
             try:
@@ -145,11 +194,50 @@ def should_probe_on_event(line: str, vm_ip: str, dhcp_seen: bool) -> tuple[bool,
         return False, dhcp_seen
     if line.startswith("SERIAL:"):
         body = line[len("SERIAL:") :]
-        if _BOOT_TRIGGER_RE.search(body):
-            return True, dhcp_seen
-        if dhcp_seen:
+        if dhcp_seen or _BOOT_TRIGGER_RE.search(body):
             return True, dhcp_seen
     return False, dhcp_seen
+
+
+def _extract_fd(lines: object) -> int | None:
+    fileno_fn = getattr(lines, "fileno", None)
+    if not callable(fileno_fn):
+        return None
+    try:
+        fd = fileno_fn()
+    except OSError:
+        return None
+    return fd if isinstance(fd, int) and fd >= 0 else None
+
+
+def _iter_fd_lines(fd: int, deadline: float, clock: Callable[[], float]) -> Iterable[str]:
+    sel = selectors.DefaultSelector()
+    sel.register(fd, selectors.EVENT_READ)
+    buf = b""
+    try:
+        while True:
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                yield raw.decode("utf-8", errors="replace").strip()
+            remaining = deadline - clock()
+            if remaining <= 0 or not sel.select(timeout=remaining):
+                return
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                return
+            buf += chunk
+    finally:
+        sel.close()
+
+
+def _iter_memory_lines(lines: Iterable[str | bytes], deadline: float, clock: Callable[[], float]) -> Iterable[str]:
+    for raw_line in lines:
+        if clock() >= deadline:
+            return
+        if isinstance(raw_line, bytes):
+            yield raw_line.decode("utf-8", errors="replace").strip()
+        else:
+            yield raw_line.strip()
 
 
 def wait_for_guest_ssh_stream(
@@ -164,58 +252,23 @@ def wait_for_guest_ssh_stream(
     if probe():
         return
     deadline = clock() + timeout_s
+    fd = _extract_fd(lines)
+    stream = _iter_fd_lines(fd, deadline, clock) if fd is not None else _iter_memory_lines(lines, deadline, clock)  # type: ignore[arg-type]
+
     dhcp_seen = False
-
-    fileno_fn = getattr(lines, "fileno", None)
-    fd: int | None = None
-    if callable(fileno_fn):
-        try:
-            fd = fileno_fn()
-        except OSError:
-            fd = None
-
-    if fd is not None:
-        sel = selectors.DefaultSelector()
-        sel.register(fd, selectors.EVENT_READ)
-        buf = b""
-        try:
-            while True:
-                while b"\n" in buf:
-                    raw, buf = buf.split(b"\n", 1)
-                    line = raw.decode("utf-8", errors="replace").strip()
-                    do_probe, dhcp_seen = should_probe_on_event(line, vm_ip, dhcp_seen)
-                    if do_probe and probe():
-                        return
-                    if clock() >= deadline:
-                        raise TimeoutError(f"Timed out waiting for SSH on {vm_ip} after {timeout_s}s")
-                remaining = deadline - clock()
-                if remaining <= 0:
-                    break
-                if not sel.select(timeout=remaining):
-                    break
-                chunk = os.read(fd, 4096)
-                if not chunk:
-                    break
-                buf += chunk
-        finally:
-            sel.close()
-    else:
-        for raw_line in lines:  # type: ignore[union-attr]
-            if clock() >= deadline:
-                break
-            line = (
-                raw_line.decode("utf-8", errors="replace").strip() if isinstance(raw_line, bytes) else raw_line.strip()
-            )
-            do_probe, dhcp_seen = should_probe_on_event(line, vm_ip, dhcp_seen)
-            if do_probe and probe():
-                return
+    for line in stream:
+        do_probe, dhcp_seen = should_probe_on_event(line, vm_ip, dhcp_seen)
+        if do_probe and probe():
+            return
+        if clock() >= deadline:
+            break
 
     if probe():
         return
     raise TimeoutError(f"Timed out waiting for SSH on {vm_ip} after {timeout_s}s")
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parse_config(argv: list[str] | None) -> _WaitConfig:
     parser = argparse.ArgumentParser(description="Wait reactively for Proxmox guest VM SSH readiness.")
     parser.add_argument("--pve-host", required=True)
     parser.add_argument("--pve-port", type=int, required=True)
@@ -225,35 +278,48 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--user", required=True)
     parser.add_argument("--timeout", type=float, default=360.0)
     args = parser.parse_args(argv)
+    return _WaitConfig(
+        pve_host=_validate_host(args.pve_host),
+        pve_port=_validate_port(args.pve_port),
+        ssh_key=_validate_ssh_key(args.ssh_key),
+        vm_id=_validate_vm_id(args.vm_id),
+        vm_ip=_validate_ip(args.vm_ip),
+        user=_validate_user(args.user),
+        timeout=max(1.0, float(args.timeout)),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    cfg = _parse_config(argv)
 
     def probe() -> bool:
-        return _probe_guest_ssh(
-            pve_host=args.pve_host,
-            pve_port=args.pve_port,
-            ssh_key=args.ssh_key,
-            user=args.user,
-            vm_ip=args.vm_ip,
-        )
+        return _probe_guest_ssh(cfg)
 
     if probe():
         return 0
 
-    remote_script = _remote_event_mux_script(args.vm_id, args.vm_ip)
+    remote_script = _remote_event_mux_script(cfg.vm_id)
     mux_proc = subprocess.Popen(
         [
             "ssh",
-            *_ssh_base_args(args.ssh_key),
+            *_ssh_base_args(cfg.ssh_key),
             "-p",
-            str(args.pve_port),
-            f"root@{args.pve_host}",
-            f"python3 -u -c {shlex.quote(remote_script)}",
+            str(cfg.pve_port),
+            "--",
+            f"root@{cfg.pve_host}",
+            "python3",
+            "-u",
+            "-",
         ],
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
     try:
-        assert mux_proc.stdout is not None
-        wait_for_guest_ssh_stream(mux_proc.stdout, args.vm_ip, probe, args.timeout)
+        assert mux_proc.stdin is not None and mux_proc.stdout is not None
+        mux_proc.stdin.write(remote_script.encode("utf-8"))
+        mux_proc.stdin.close()
+        wait_for_guest_ssh_stream(mux_proc.stdout, cfg.vm_ip, probe, cfg.timeout)
     except TimeoutError as exc:
         err = ""
         if mux_proc.poll() is not None and mux_proc.stderr is not None:

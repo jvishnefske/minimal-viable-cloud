@@ -23,13 +23,16 @@ from harness.waiting import wait_until, wait_with_process_stream
 log = logging.getLogger(__name__)
 
 ISTIO_RATE_PROMQL = 'sum(rate(istio_requests_total{reporter="destination",destination_workload=~"time-.*"}[1m]))'
+_CLIENT_DEPLOYMENT = "deployment/time-interval-client"
+_GRAFANA_HEALTH_DESC = "Grafana /api/health"
+_PROM_METRICS_DESC = "Istio Prometheus metrics"
 
 DEFAULT_LOG_TARGETS: tuple[tuple[str, str], ...] = (
     ("deployment/time-server", "time-server"),
     ("deployment/time-server", "istio-proxy"),
     ("deployment/time-interval-server", "time-interval-server"),
     ("deployment/time-interval-server", "istio-proxy"),
-    ("deployment/time-interval-client", "time-interval-client"),
+    (_CLIENT_DEPLOYMENT, "time-interval-client"),
 )
 
 
@@ -265,7 +268,7 @@ def wait_for_otel_trace(
                     "mvc",
                     "logs",
                     "-f",
-                    "deployment/time-interval-client",
+                    _CLIENT_DEPLOYMENT,
                     "-c",
                     "time-interval-client",
                     "--tail=0",
@@ -317,7 +320,7 @@ def _wait_for_grafana_health(
 
     try:
         if wait_next is not None:
-            wait_until(_check, wait_next, timeout_s, clock=clock, description="Grafana /api/health")
+            wait_until(_check, wait_next, timeout_s, clock=clock, description=_GRAFANA_HEALTH_DESC)
         elif k8s_env is not None:
             wait_with_process_stream(
                 ["kubectl", "-n", "mvc", "logs", "-f", "deployment/grafana", "--tail=20"],
@@ -325,10 +328,10 @@ def _wait_for_grafana_health(
                 timeout_s,
                 env=k8s_env,
                 clock=clock,
-                description="Grafana /api/health",
+                description=_GRAFANA_HEALTH_DESC,
             )
         else:
-            wait_until(_check, None, timeout_s, clock=clock, description="Grafana /api/health")
+            wait_until(_check, None, timeout_s, clock=clock, description=_GRAFANA_HEALTH_DESC)
     except TimeoutError as exc:
         raise TimeoutError(f"Grafana did not become healthy on port {grafana_port}") from exc
 
@@ -472,7 +475,7 @@ def wait_for_istio_metrics(
 
     try:
         if wait_next is not None:
-            return wait_until(_check, wait_next, timeout_s, clock=clock, description="Istio Prometheus metrics")
+            return wait_until(_check, wait_next, timeout_s, clock=clock, description=_PROM_METRICS_DESC)
         if k8s_env is not None:
             return wait_with_process_stream(
                 [
@@ -481,7 +484,7 @@ def wait_for_istio_metrics(
                     "mvc",
                     "logs",
                     "-f",
-                    "deployment/time-interval-client",
+                    _CLIENT_DEPLOYMENT,
                     "-c",
                     "time-interval-client",
                     "--tail=0",
@@ -490,9 +493,9 @@ def wait_for_istio_metrics(
                 timeout_s,
                 env=k8s_env,
                 clock=clock,
-                description="Istio Prometheus metrics",
+                description=_PROM_METRICS_DESC,
             )
-        return wait_until(_check, None, timeout_s, clock=clock, description="Istio Prometheus metrics")
+        return wait_until(_check, None, timeout_s, clock=clock, description=_PROM_METRICS_DESC)
     except TimeoutError as exc:
         raise TimeoutError(f"Istio request rate never appeared in Prometheus: {last}") from exc
 
