@@ -15,6 +15,7 @@
         requests
         pyyaml
         playwright
+        pillow
         typer
         pydantic
         hatchling

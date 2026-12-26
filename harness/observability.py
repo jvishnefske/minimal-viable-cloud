@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import html
+import importlib.metadata
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -23,9 +25,83 @@ from harness.waiting import wait_until, wait_with_process_stream
 log = logging.getLogger(__name__)
 
 ISTIO_RATE_PROMQL = 'sum(rate(istio_requests_total{reporter="destination",destination_workload=~"time-.*"}[1m]))'
+MVC_BUILD_INFO_PROMQL = "mvc_build_info"
+DASHBOARD_VIEWPORT_WIDTH = 1440
+DASHBOARD_VIEWPORT_HEIGHT = 960
+MIN_DASHBOARD_WIDTH = 1280
+MAX_DASHBOARD_WIDTH = 1600
+MAX_DASHBOARD_WEBP_BYTES = 300_000
+DASHBOARD_REQUIRED_TITLES: tuple[str, ...] = (
+    "mvc version",
+    "mTLS STRICT",
+    "Flux Ready",
+    "Capabilities",
+    "Sidecar-injected pods",
+    "Request rate",
+    "p99 latency",
+    "Traces (Tempo)",
+    "Request rate by destination",
+)
+DASHBOARD_DATA_PANELS: tuple[str, ...] = (
+    "mTLS STRICT",
+    "Flux Ready",
+    "Sidecar-injected pods",
+    "Request rate",
+    "p99 latency",
+    "Traces (Tempo)",
+)
+DASHBOARD_READY_PROMQL: tuple[tuple[str, str], ...] = (
+    ("request rate", ISTIO_RATE_PROMQL),
+    (
+        "mTLS STRICT",
+        '100 * sum(istio_requests_total{reporter="destination",destination_workload=~"time-.*",connection_security_policy="mutual_tls"}) / sum(istio_requests_total{reporter="destination",destination_workload=~"time-.*"})',
+    ),
+    ("sidecar-injected pods", 'sum(up{job="istio-proxies"} == 1)'),
+    (
+        "p99 latency",
+        'histogram_quantile(0.99, sum by (le) (rate(istio_request_duration_milliseconds_bucket{reporter="destination",destination_workload=~"time-.*"}[1m])))',
+    ),
+    ("Tempo traces", "sum(tempo_ingester_traces_created_total) or sum(tempo_distributor_spans_received_total)"),
+    (
+        "Flux controllers",
+        'count(gotk_reconcile_condition{job="flux-controllers",type="Ready",status="True"} == 1) or count(gotk_reconcile_duration_seconds_count{job="flux-controllers"} > 0) or sum(up{job="flux-controllers"} == 1)',
+    ),
+)
 _CLIENT_DEPLOYMENT = "deployment/time-interval-client"
+_CLIENT_LOG_STREAM_CMD: tuple[str, ...] = (
+    "kubectl",
+    "-n",
+    "mvc",
+    "logs",
+    "-f",
+    _CLIENT_DEPLOYMENT,
+    "-c",
+    "time-interval-client",
+    "--tail=0",
+)
+_CHROMIUM_ARGS: list[str] = ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"]
 _GRAFANA_HEALTH_DESC = "Grafana /api/health"
 _PROM_METRICS_DESC = "Istio Prometheus metrics"
+_PANEL_TEXT_JS = """
+const readPanelText = (title) => {
+    const header = document.querySelector(`[data-testid="data-testid Panel header ${title}"]`);
+    let panel = header ? header.closest('section, .react-grid-item, [data-viz-panel-key]') : null;
+    if (!panel) {
+        const candidates = Array.from(document.querySelectorAll('section, .react-grid-item'));
+        panel = candidates.find((el) => {
+            const h = el.querySelector('h2, [data-testid*="Panel header"]');
+            return h && h.textContent && h.textContent.trim() === title;
+        }) || null;
+    }
+    if (!panel) return null;
+    const content = panel.querySelector('[data-testid="data-testid panel content"], .panel-content') || panel;
+    let text = (content.innerText || content.textContent || '').trim();
+    if (content === panel && text.startsWith(title)) {
+        text = text.slice(title.length).trim();
+    }
+    return text;
+};
+"""
 
 DEFAULT_LOG_TARGETS: tuple[tuple[str, str], ...] = (
     ("deployment/time-server", "time-server"),
@@ -538,6 +614,201 @@ def capture_grafana_dashboard_screenshot(
     log.info("Saved Grafana dashboard screenshot: %s (%d bytes)", screenshot_path, size_bytes)
     assert size_bytes > 20_000, f"Grafana dashboard screenshot unexpectedly small ({size_bytes} bytes)"
     return screenshot_path
+
+
+def get_package_version(distribution: str = "minimal-viable-cloud") -> str:
+    """Return the installed package version from importlib.metadata (falling back to source __version__)."""
+    try:
+        return importlib.metadata.version(distribution)
+    except importlib.metadata.PackageNotFoundError:
+        from minimal_viable_cloud import __version__
+
+        return __version__
+
+
+def query_prometheus_build_info_version(
+    grafana_port: int,
+    *,
+    timeout_s: float = 5.0,
+) -> str | None:
+    """Read the `version` label from `mvc_build_info` via Grafana's Prometheus datasource proxy."""
+    url = f"http://127.0.0.1:{grafana_port}/api/datasources/proxy/uid/prometheus/api/v1/query"
+    resp = requests.get(url, params={"query": MVC_BUILD_INFO_PROMQL}, timeout=timeout_s)
+    resp.raise_for_status()
+    results = resp.json().get("data", {}).get("result", [])
+    if not results:
+        return None
+    version = results[0].get("metric", {}).get("version")
+    return str(version).strip() if isinstance(version, str) and version.strip() else None
+
+
+def wait_for_dashboard_metrics(
+    grafana_port: int,
+    expected_version: str,
+    *,
+    timeout_s: float = 240,
+    k8s_env: dict[str, str] | None = None,
+    wait_next: Callable[[float], None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> str:
+    """Wait reactively until `mvc_build_info` and every capability PromQL query return live data."""
+    last = "no response"
+
+    def _check() -> str | None:
+        nonlocal last
+        try:
+            observed_ver = query_prometheus_build_info_version(grafana_port, timeout_s=5.0)
+            if observed_ver != expected_version:
+                last = f"mvc_build_info version={observed_ver!r} (expected {expected_version!r})"
+                return None
+            for label, promql in DASHBOARD_READY_PROMQL:
+                val = query_prometheus_scalar(grafana_port, promql, timeout_s=5.0)
+                if val <= 0 or math.isnan(val):
+                    last = f"{label} returned {val}"
+                    return None
+            return observed_ver
+        except (requests.RequestException, ValueError, KeyError, IndexError) as exc:
+            last = str(exc)
+            return None
+
+    desc = "Grafana dashboard Prometheus metrics"
+    try:
+        if wait_next is not None:
+            return wait_until(_check, wait_next, timeout_s, clock=clock, description=desc)
+        if k8s_env is not None:
+            return wait_with_process_stream(
+                _CLIENT_LOG_STREAM_CMD,
+                _check,
+                timeout_s,
+                env=k8s_env,
+                clock=clock,
+                description=desc,
+            )
+        return wait_until(_check, None, timeout_s, clock=clock, description=desc)
+    except TimeoutError as exc:
+        raise TimeoutError(f"Dashboard metrics never became ready in Prometheus: {last}") from exc
+
+
+def convert_png_to_webp(
+    png_path: Path,
+    webp_path: Path,
+    *,
+    quality: int = 80,
+    min_width: int = MIN_DASHBOARD_WIDTH,
+    max_width: int = MAX_DASHBOARD_WIDTH,
+    max_webp_bytes: int = MAX_DASHBOARD_WEBP_BYTES,
+) -> tuple[int, int, int]:
+    """Convert a captured dashboard PNG to WebP and validate its dimensions and byte budget."""
+    from PIL import Image
+
+    with Image.open(png_path) as img:
+        width, height = img.size
+        if not (min_width <= width <= max_width):
+            raise AssertionError(f"Dashboard width {width}px outside expected range {min_width}..{max_width}px")
+        img.save(webp_path, format="WEBP", quality=quality, method=6)
+
+    webp_bytes = webp_path.stat().st_size
+    if webp_bytes <= 0 or webp_bytes >= max_webp_bytes:
+        raise AssertionError(f"Dashboard WebP size {webp_bytes} bytes outside expected (0, {max_webp_bytes}) bytes")
+    return width, height, webp_bytes
+
+
+def _wait_for_dashboard_panels(page: Any, *, expected_version: str, timeout_ms: int = 60000) -> str:
+    """Wait reactively until the version panel and capability panels have live data, returning the version string."""
+    for title in DASHBOARD_REQUIRED_TITLES:
+        page.get_by_text(title, exact=False).first.wait_for(timeout=timeout_ms)
+
+    page.wait_for_function(
+        f"""([expectedVersion, dataPanels]) => {{
+            {_PANEL_TEXT_JS}
+            const emptyRe = /^(no data|loading|n\\/a|-)$/i;
+            const verText = readPanelText("mvc version");
+            if (!verText || emptyRe.test(verText) || verText !== expectedVersion) {{
+                return false;
+            }}
+            for (const title of dataPanels) {{
+                const text = readPanelText(title);
+                if (!text || emptyRe.test(text) || !/\\d/.test(text)) {{
+                    return false;
+                }}
+            }}
+            return true;
+        }}""",
+        arg=[expected_version, list(DASHBOARD_DATA_PANELS)],
+        timeout=timeout_ms,
+    )
+    rendered = page.evaluate(
+        f"""() => {{
+            {_PANEL_TEXT_JS}
+            return readPanelText("mvc version") || "";
+        }}"""
+    )
+    return str(rendered).strip()
+
+
+def capture_release_dashboard_screenshot(
+    grafana_port: int,
+    *,
+    expected_version: str | None = None,
+    output_dir: Path | None = None,
+    k8s_env: dict[str, str] | None = None,
+    webp_quality: int = 80,
+) -> tuple[Path, Path, str]:
+    """Capture the release Grafana dashboard as PNG + WebP after reactively verifying version and live metrics."""
+    version = expected_version or get_package_version()
+    target_dir = output_dir or OUTPUT_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    png_path = target_dir / "mvc-dashboard.png"
+    webp_path = target_dir / "mvc-dashboard.webp"
+
+    _wait_for_grafana_health(grafana_port, k8s_env=k8s_env)
+    wait_for_dashboard_metrics(grafana_port, version, k8s_env=k8s_env)
+
+    url = f"http://127.0.0.1:{grafana_port}/d/mvc-istio-mesh/mvc-istio-mesh?orgId=1&from=now-15m&to=now&kiosk"
+    chromium_bin = _find_chromium()
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            executable_path=chromium_bin,
+            headless=True,
+            args=_CHROMIUM_ARGS,
+        )
+        try:
+            page = browser.new_context(
+                viewport={"width": DASHBOARD_VIEWPORT_WIDTH, "height": DASHBOARD_VIEWPORT_HEIGHT}
+            ).new_page()
+            with page.expect_response(
+                lambda resp: "/api/ds/query" in resp.url and resp.status == 200,
+                timeout=60000,
+            ):
+                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            rendered_version = _wait_for_dashboard_panels(page, expected_version=version, timeout_ms=60000)
+            _wait_for_canvases(page, min_count=1, timeout_ms=45000)
+            _wait_for_grafana_render_settled(page)
+            page.screenshot(path=str(png_path), full_page=True)
+        finally:
+            browser.close()
+
+    if rendered_version != version:
+        raise AssertionError(f"Dashboard 'mvc version' panel rendered {rendered_version!r}, expected {version!r}")
+
+    png_bytes = png_path.stat().st_size
+    if png_bytes <= 20_000:
+        raise AssertionError(f"Grafana release screenshot unexpectedly small ({png_bytes} bytes)")
+
+    width, height, webp_bytes = convert_png_to_webp(png_path, webp_path, quality=webp_quality)
+    log.info(
+        "Saved release Grafana dashboard screenshots: %s (%d bytes), %s (%d bytes, %dx%d, version=%s)",
+        png_path,
+        png_bytes,
+        webp_path,
+        webp_bytes,
+        width,
+        height,
+        rendered_version,
+    )
+    return png_path, webp_path, rendered_version
 
 
 def capture_prometheus_query_screenshot(

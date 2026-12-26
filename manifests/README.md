@@ -5,7 +5,7 @@ Kustomize sources deployed via gitless Flux OCI artifacts in two ordered layers 
 ## Layout
 
 - [istio-operator.yaml](istio-operator.yaml) — `IstioOperator` spec (pinned Istio `1.31.3`, JSON stdout access logs, Tempo OTel tracing provider, resource limits).
-- `infra/` — Platform Flux Kustomization (`mvc-infra`): `mvc` namespace (`istio-injection: enabled`), `STRICT` `PeerAuthentication`, mesh `Telemetry`, Tempo, Prometheus, and Grafana + provisioned `mvc-istio-mesh` dashboard.
+- `infra/` — Platform Flux Kustomization (`mvc-infra`): `mvc` namespace (`istio-injection: enabled`), `STRICT` `PeerAuthentication`, mesh `Telemetry`, Tempo, Prometheus (scraping Istio Envoy sidecars, Flux controllers in `flux-system`, Tempo `/metrics`, and emitting `mvc_build_info{version=...}` via a pushgateway-free Prometheus recording rule in `prometheus-config`), and Grafana + provisioned `mvc-istio-mesh` dashboard.
 - `base/` — Shared application manifests (`time-server`, `time-interval-server`, `time-interval-client`) and Istio `DestinationRule` / `VirtualService` routing (`ISTIO_MUTUAL`).
 - `overlays/` — Target overlays layered onto `base/`:
   - `fedora-coreos/`, `ubuntu-core/`, `nixos/` — 1-server distro overlays (patch `OS_DISTRO`).

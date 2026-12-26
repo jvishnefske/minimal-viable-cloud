@@ -51,7 +51,42 @@ def test_infra_grafana_provisions_prometheus_and_dashboard() -> None:
     assert {d["uid"] for d in ds} == {"tempo", "prometheus"}
     dash = json.loads(cms["grafana-dashboards"]["data"]["istio-mesh.json"])
     assert dash["uid"] == "mvc-istio-mesh"
-    assert all(p["targets"][0]["expr"].count("istio_") for p in dash["panels"])
+
+    by_title = {p["title"]: p for p in dash["panels"]}
+    assert by_title["mvc version"]["type"] == "stat"
+    assert by_title["mvc version"]["targets"][0]["expr"] == "mvc_build_info"
+    assert by_title["Capabilities"]["type"] == "row"
+    assert "mutual_tls" in by_title["mTLS STRICT"]["targets"][0]["expr"]
+    assert "istio-proxies" in by_title["Sidecar-injected pods"]["targets"][0]["expr"]
+    assert (
+        by_title["Request rate"]["targets"][0]["expr"]
+        == 'sum(rate(istio_requests_total{reporter="destination",destination_workload=~"time-.*"}[1m]))'
+    )
+    assert "histogram_quantile(0.99" in by_title["p99 latency"]["targets"][0]["expr"]
+    assert "tempo_" in by_title["Traces (Tempo)"]["targets"][0]["expr"]
+    assert any("tempo" in link["url"] for link in by_title["Traces (Tempo)"].get("links", []))
+    assert "flux-controllers" in by_title["Flux Ready"]["targets"][0]["expr"]
+
+    timeseries_panels = [p for p in dash["panels"] if p["type"] == "timeseries"]
+    assert len(timeseries_panels) == 4
+    assert all("istio_" in p["targets"][0]["expr"] for p in timeseries_panels)
+
+
+def test_prometheus_build_info_matches_package_version() -> None:
+    import tomllib
+
+    from harness.config import REPO_ROOT
+    from minimal_viable_cloud import __version__
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == __version__
+
+    docs = _render("infra")
+    cms = {d["metadata"]["name"]: d for d in _by_kind(docs, "ConfigMap")}
+    rules = yaml.safe_load(cms["prometheus-config"]["data"]["rules.yml"])
+    build_rules = [r for g in rules["groups"] for r in g["rules"] if r.get("record") == "mvc_build_info"]
+    assert len(build_rules) == 1
+    assert build_rules[0]["labels"]["version"] == __version__
 
 
 def test_istio_operator_enables_access_log() -> None:

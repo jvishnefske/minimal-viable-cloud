@@ -2,6 +2,14 @@
 
 On-prem Kubernetes with **Istio** service mesh and **gitless GitOps** (Flux pulling OCI artifacts), designed to run offline/airgapped on 1 to N servers and scale cleanly into hybrid cloud. Bring your HTTP/gRPC/Connect services; MVC handles immutable OS provisioning, `STRICT` mTLS, telemetry (Prometheus, Tempo, Grafana), and reproducible delivery without a Git server on prem.
 
+## Latest Release
+
+[![PyPI version](https://img.shields.io/pypi/v/minimal-viable-cloud)](https://pypi.org/project/minimal-viable-cloud/) [![Latest GitHub release](https://img.shields.io/github/v/release/jvishnefske/minimal-viable-cloud)](https://github.com/jvishnefske/minimal-viable-cloud/releases/latest)
+
+<img src="https://github.com/jvishnefske/minimal-viable-cloud/releases/latest/download/mvc-dashboard.webp" alt="MVC Grafana dashboard showing mvc version, STRICT mTLS, Flux Ready, sidecar-injected pods, request rate, p99 latency, and Tempo traces" width="100%" />
+
+Captured automatically on every `v*` release tag against a live kind + Istio + Flux + Prometheus + Tempo cluster by [`.github/workflows/release-screenshot.yml`](.github/workflows/release-screenshot.yml). To backfill an existing tag (such as `v0.1.0`), run `gh workflow run release-screenshot.yml -f tag=v0.1.0` after merging.
+
 ## 10-Minute Quickstart (No VM Required)
 
 Verify the repo, render the Kubernetes manifests, and validate Istio config offline (requires [Nix](https://nixos.org/) with flakes enabled):
