@@ -109,5 +109,19 @@ def test_symlinked_source_outside_root_is_not_counted(tmp_path: Path) -> None:
 @pytest.mark.unit
 def test_block_comment_edge_cases(tmp_path: Path) -> None:
     go = tmp_path / "main.go"
-    go.write_text("/* a */ x := 1\n/*/ still comment */\n/* open\n*/ // tail\n/* c */ y\n", encoding="utf-8")
-    assert count_file_sloc(go) == (2, 4 + 1)
+    go.write_text("/* a */ x := 1\n/*/ still comment */\n/* open\nmiddle\n*/ // tail\n/* c */ y\n", encoding="utf-8")
+    assert count_file_sloc(go) == (2, 6)
+
+    py = tmp_path / "doc.py"
+    py.write_text('"""\nline 1\nline 2\n"""\nx = 1\n', encoding="utf-8")
+    assert count_file_sloc(py) == (1, 5)
+
+    # Ignored directories, "other" category, and N/A delta formatting
+    (tmp_path / "__pycache__").mkdir()
+    (tmp_path / "__pycache__" / "skip.py").write_text("a = 1\n", encoding="utf-8")
+    (tmp_path / "misc").mkdir()
+    (tmp_path / "misc" / "tool.py").write_text("x = 1\n", encoding="utf-8")
+    res = compare_os_sloc(tmp_path, {"empty": ("missing",), "misc": ("misc", "__pycache__")})
+    assert res["misc"]["by_category"]["other"] == 1
+    assert res["empty"]["delta_vs_min_sloc"] is None
+    assert "N/A (not yet added)" in format_sloc_table(res)

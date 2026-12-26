@@ -10,7 +10,8 @@ from pathlib import Path
 import pytest
 import requests
 
-from harness.airgap_http_server import make_server, resolve_artifact, server_tls_context
+from harness.airgap_http_server import _sd_notify, make_server, resolve_artifact, server_tls_context
+from harness.airgap_http_server import main as airgap_main
 from harness.config import (
     DNSMASQ_CONF_MARKER,
     NETWORK,
@@ -61,7 +62,9 @@ def test_dnsmasq_conf_lists_every_guest() -> None:
     ("section", "key", "value"),
     [
         ("bridge", "gateway", "10.0.0.1"),
+        ("bridge", "gateway", "192.168.77.0"),
         ("bridge", "subnet", "192.168.77.1/24"),
+        ("bridge", "subnet", "fd00::/64"),
         ("bridge", "dhcp_first", "192.168.77.250"),
         ("bridge", "name", "br0\ninterface=eth0"),
         ("guest", "ip", "192.168.77.150"),
@@ -86,6 +89,10 @@ def test_network_plan_requires_tables() -> None:
     bridge_only = {"bridge": _plan_doc()["bridge"]}
     with pytest.raises(ValueError):
         parse_network_plan(bridge_only)
+    bad_guest = _plan_doc()
+    bad_guest["guests"]["fedora-coreos"] = "not-a-table"
+    with pytest.raises(ValueError):
+        parse_network_plan(bad_guest)
 
 
 @pytest.mark.unit
@@ -177,6 +184,26 @@ def test_resolve_artifact_stays_inside_root(airgap_root: Path) -> None:
     assert resolve_artifact(root, "/airgap/k3s/k3s?x=1") == os.path.realpath(airgap_root / "k3s" / "k3s")
     for path in ("/airgap/../secret", "/airgap/escape", "/airgap/k3s", "/airgap/", "/airgap/a\x00b", "/other/k3s"):
         assert resolve_artifact(root, path) is None
+
+
+@pytest.mark.unit
+def test_airgap_server_main_requires_tls_and_sd_notify(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+
+    monkeypatch.delenv("AIRGAP_TLS_CERT", raising=False)
+    monkeypatch.delenv("AIRGAP_TLS_KEY", raising=False)
+    assert airgap_main() == 2
+
+    monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+    assert _sd_notify("READY=1") is False
+
+    sock_path = tmp_path / "airgap-notify.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as server:
+        server.bind(str(sock_path))
+        server.settimeout(2.0)
+        monkeypatch.setenv("NOTIFY_SOCKET", str(sock_path))
+        assert _sd_notify("READY=1") is True
+        assert server.recv(64) == b"READY=1"
 
 
 @pytest.mark.unit

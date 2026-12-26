@@ -10,7 +10,6 @@ import socket
 import subprocess
 import tempfile
 import textwrap
-import time
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +39,7 @@ from harness.config import (
     UBUNTU_CORE_URL,
     with_dnsmasq_conf,
 )
+from harness.waiting import wait_for_file_log
 
 log = logging.getLogger(__name__)
 
@@ -341,7 +341,14 @@ def create_nocloud_iso(
     return out_iso
 
 
-def _ssh_cmd(port: int, key_path: Path, cmd: str, timeout: int = 300) -> subprocess.CompletedProcess[str]:
+def _ssh_cmd(
+    port: int,
+    key_path: Path,
+    cmd: str,
+    timeout: int = 300,
+    *,
+    connection_attempts: int = 1,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
             "ssh",
@@ -360,6 +367,8 @@ def _ssh_cmd(port: int, key_path: Path, cmd: str, timeout: int = 300) -> subproc
             "-o",
             "ConnectTimeout=5",
             "-o",
+            f"ConnectionAttempts={connection_attempts}",
+            "-o",
             "BatchMode=yes",
             "root@127.0.0.1",
             cmd,
@@ -370,17 +379,25 @@ def _ssh_cmd(port: int, key_path: Path, cmd: str, timeout: int = 300) -> subproc
     )
 
 
-def _wait_ssh(port: int, key_path: Path, timeout_s: int = 300) -> None:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        try:
-            r = _ssh_cmd(port, key_path, "echo ready", timeout=10)
-            if r.returncode == 0 and "ready" in r.stdout:
-                return
-        except subprocess.TimeoutExpired:
-            pass
-        time.sleep(3)
-    raise TimeoutError(f"Timed out waiting for SSH on port {port}")
+def _wait_ssh(
+    port: int,
+    key_path: Path,
+    timeout_s: int = 300,
+    *,
+    serial_log: Path | None = None,
+    start_offset: int = 0,
+) -> None:
+    if serial_log is not None:
+        wait_for_file_log(
+            serial_log,
+            r"(login:|Started .*OpenBSD Secure Shell|Reached target .*multi-user\.target)",
+            timeout_s,
+            start_offset=start_offset,
+        )
+    r = _ssh_cmd(port, key_path, "echo ready", timeout=max(15, min(60, timeout_s)), connection_attempts=15)
+    if r.returncode == 0 and "ready" in r.stdout:
+        return
+    raise TimeoutError(f"Timed out waiting for SSH on port {port}: rc={r.returncode} err={r.stderr.strip()}")
 
 
 def ensure_pve_base_image(
@@ -461,7 +478,7 @@ def ensure_pve_base_image(
     log.info("Booting Debian 12 VM to bake Proxmox VE + Ceph base image (ssh port %d)...", ssh_port)
     proc = subprocess.Popen(qemu_cmd)
     try:
-        _wait_ssh(ssh_port, ssh_key_path, timeout_s=240)
+        _wait_ssh(ssh_port, ssh_key_path, timeout_s=240, serial_log=serial_log)
         log.info("Debian 12 builder VM is reachable via SSH. Installing Proxmox kernel...")
 
         phase1 = textwrap.dedent(
@@ -519,9 +536,9 @@ def ensure_pve_base_image(
             raise RuntimeError(f"PVE base phase1 failed:\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
 
         log.info("Rebooting builder VM into Proxmox kernel...")
-        _ssh_cmd(ssh_port, ssh_key_path, "nohup sh -c 'sleep 1; reboot' >/dev/null 2>&1 &", timeout=15)
-        time.sleep(10)
-        _wait_ssh(ssh_port, ssh_key_path, timeout_s=240)
+        reboot_offset = serial_log.stat().st_size if serial_log.exists() else 0
+        _ssh_cmd(ssh_port, ssh_key_path, "systemctl reboot --no-block", timeout=15)
+        _wait_ssh(ssh_port, ssh_key_path, timeout_s=240, serial_log=serial_log, start_offset=reboot_offset)
 
         uname_r = _ssh_cmd(ssh_port, ssh_key_path, "uname -r", timeout=15).stdout.strip()
         log.info("Builder VM rebooted on kernel: %s", uname_r)
@@ -570,7 +587,7 @@ def ensure_pve_base_image(
             raise RuntimeError(f"PVE base phase2 failed:\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
 
         log.info("Shutting down builder VM cleanly...")
-        _ssh_cmd(ssh_port, ssh_key_path, "nohup sh -c 'sleep 1; poweroff' >/dev/null 2>&1 &", timeout=15)
+        _ssh_cmd(ssh_port, ssh_key_path, "systemctl poweroff --no-block", timeout=15)
         proc.wait(timeout=120)
     except Exception:
         proc.terminate()

@@ -18,6 +18,7 @@ from __future__ import annotations
 import http.server
 import os
 import shutil
+import socket
 import socketserver
 import ssl
 import sys
@@ -89,6 +90,17 @@ def make_server(root: str, bind: str, port: int, ctx: ssl.SSLContext) -> Threade
     return srv
 
 
+def _sd_notify(state: str) -> bool:
+    """Notify systemd (Type=notify) via NOTIFY_SOCKET using stdlib only."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return False
+    sock_addr = "\0" + addr[1:] if addr.startswith("@") else addr
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.sendto(state.encode("utf-8"), sock_addr)
+    return True
+
+
 def main() -> int:
     cert = os.environ.get("AIRGAP_TLS_CERT")
     key = os.environ.get("AIRGAP_TLS_KEY")
@@ -99,6 +111,7 @@ def main() -> int:
     bind = os.environ.get("AIRGAP_BIND", "")
     port = int(os.environ.get("AIRGAP_PORT", "8090"))
     with make_server(root, bind, port, server_tls_context(cert, key)) as srv:
+        _sd_notify("READY=1")
         srv.serve_forever()
     return 0
 

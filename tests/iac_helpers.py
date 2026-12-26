@@ -20,13 +20,17 @@ from harness.config import (
     PVE_HOSTNAME,
     PVE_OCI_REGISTRY_PORT,
 )
+from harness.images import pick_free_port
 from harness.observability import (
     capture_grafana_dashboard_screenshot,
     capture_grafana_trace_screenshot,
+    capture_logs_evidence_screenshot,
+    capture_prometheus_query_screenshot,
     wait_for_istio_metrics,
     wait_for_otel_trace,
 )
-from harness.proxmox import ProxmoxHarness
+from harness.proxmox import ProxmoxHarness, _terminate_proc
+from harness.waiting import drain_stream_async, wait_for_log
 
 log = logging.getLogger(__name__)
 
@@ -244,6 +248,7 @@ def run_iac_e2e_test(
     reg_fwd = None
     tempo_fwd = None
     grafana_fwd = None
+    prom_pf: subprocess.Popen[bytes] | None = None
 
     try:
         # Stream compressed .raw.zst directly over SSH into Ceph RBD template (zero SCP / PVE disk copy)
@@ -344,11 +349,22 @@ def run_iac_e2e_test(
         # 5. Verify the EXACT RPC trace ID (with all 3 services + per-hop Istio Envoy spans) in Tempo & screenshot Grafana
         tempo_port, tempo_fwd = pve.start_port_forward(vm_ip, 30320)
         grafana_port, grafana_fwd = pve.start_port_forward(vm_ip, 30300)
-        trace_id, _ = wait_for_otel_trace(tempo_port, distro, trace_id=rpc_trace_id, timeout_s=180)
+        trace_id, _ = wait_for_otel_trace(
+            tempo_port,
+            distro,
+            trace_id=rpc_trace_id,
+            timeout_s=180,
+            k8s_env=k8s_env,
+        )
         assert trace_id == rpc_trace_id
-        screenshot_path = capture_grafana_trace_screenshot(grafana_port, trace_id, distro)
-        # 6. Istio metrics reach Prometheus and the provisioned Grafana dashboard renders them
-        wait_for_istio_metrics(
+        screenshot_path = capture_grafana_trace_screenshot(grafana_port, trace_id, distro, k8s_env=k8s_env)
+
+        # 6. Capture container + Envoy sidecar logs evidence screenshot
+        logs_path = capture_logs_evidence_screenshot(k8s_env, distro, trace_id=trace_id)
+        assert logs_path.exists()
+
+        # 7. Istio metrics reach Prometheus; capture Prometheus query + provisioned Grafana dashboard screenshots
+        observed_rate = wait_for_istio_metrics(
             grafana_port,
             generate_traffic=lambda: _run(
                 [
@@ -366,11 +382,31 @@ def run_iac_e2e_test(
                 env=k8s_env,
                 timeout=60,
             ),
+            k8s_env=k8s_env,
         )
-        dashboard_path = capture_grafana_dashboard_screenshot(grafana_port, distro)
+        assert observed_rate > 0
+        prom_port = pick_free_port()
+        prom_pf = subprocess.Popen(
+            ["kubectl", "-n", "mvc", "port-forward", "svc/prometheus", f"{prom_port}:9090"],
+            env=k8s_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        assert prom_pf.stdout is not None
+        wait_for_log(prom_pf.stdout, rf"Forwarding from 127\.0\.0\.1:{prom_port}", timeout_s=30)
+        drain_stream_async(prom_pf.stdout)
+        prom_path, prom_value = capture_prometheus_query_screenshot(
+            grafana_port,
+            distro,
+            k8s_env=k8s_env,
+            prometheus_port=prom_port,
+        )
+        assert prom_path.exists() and prom_value > 0
+        dashboard_path = capture_grafana_dashboard_screenshot(grafana_port, distro, k8s_env=k8s_env)
         assert dashboard_path.exists()
         return trace_id, screenshot_path
     finally:
+        _terminate_proc(prom_pf, timeout=5)
         for fwd in (grafana_fwd, tempo_fwd, reg_fwd, api_fwd):
             if fwd is not None:
                 pve.stop_port_forward(fwd)
