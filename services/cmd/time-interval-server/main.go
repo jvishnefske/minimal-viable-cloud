@@ -22,6 +22,7 @@ import (
 	"github.com/minimal-viable-cloud/services/gen/interval/v1/intervalv1connect"
 	timev1 "github.com/minimal-viable-cloud/services/gen/time/v1"
 	"github.com/minimal-viable-cloud/services/gen/time/v1/timev1connect"
+	"github.com/minimal-viable-cloud/services/internal/serviceurl"
 	"github.com/minimal-viable-cloud/services/internal/telemetry"
 )
 
@@ -117,9 +118,14 @@ func main() {
 		log.Fatalf("otelconnect interceptor: %v", err)
 	}
 
-	timeServerURL := os.Getenv("TIME_SERVER_URL")
-	if timeServerURL == "" {
-		timeServerURL = "http://time-server:8080"
+	timeServerURL, err := serviceurl.FromEnv(serviceurl.Spec{
+		AddrEnv:      "TIME_SERVER_ADDR",
+		SchemeEnv:    "TIME_SERVER_SCHEME",
+		LegacyURLEnv: "TIME_SERVER_URL",
+		DefaultAddr:  "time-server:8080",
+	})
+	if err != nil {
+		log.Fatalf("resolve time-server address: %v", err)
 	}
 
 	timeClient := timev1connect.NewTimeServiceClient(

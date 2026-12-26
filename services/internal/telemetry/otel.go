@@ -24,12 +24,7 @@ func InitTracer(ctx context.Context, serviceName string) (func(context.Context) 
 	}
 	hostname, _ := os.Hostname()
 
-	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
-	if endpoint == "" {
-		endpoint = "tempo:4318"
-	}
-	endpoint = strings.TrimPrefix(endpoint, "http://")
-	endpoint = strings.TrimPrefix(endpoint, "https://")
+	endpoint := normalizeOTLPEndpoint(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
 
 	exporter, err := otlptracehttp.New(
 		ctx,
@@ -66,4 +61,17 @@ func InitTracer(ctx context.Context, serviceName string) (func(context.Context) 
 	))
 
 	return tp.Shutdown, nil
+}
+
+func normalizeOTLPEndpoint(raw string) string {
+	endpoint := strings.TrimSpace(raw)
+	if endpoint == "" {
+		return "tempo:4318"
+	}
+	if scheme, rest, ok := strings.Cut(endpoint, "://"); ok {
+		if strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https") {
+			endpoint = rest
+		}
+	}
+	return strings.TrimRight(endpoint, "/")
 }

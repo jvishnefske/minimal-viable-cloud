@@ -76,6 +76,59 @@ def test_flux_app_depends_on_infra() -> None:
         return next(d for d in yaml.safe_load_all(text) if d["kind"] == "Kustomization")
 
     infra, app = kustomization("infra"), kustomization("app")
-    assert infra["metadata"]["name"] == "mvc-infra" and "dependsOn" not in infra["spec"]
+    assert infra["metadata"]["name"] == "mvc-infra"
+    assert "dependsOn" not in infra["spec"]
     assert app["metadata"]["name"] == "mvc-app"
     assert app["spec"]["dependsOn"] == [{"name": "mvc-infra"}]
+
+
+def _deployment_env(docs: list[dict[str, Any]], name: str) -> dict[str, str]:
+    dep = next(d for d in _by_kind(docs, "Deployment") if d["metadata"]["name"] == name)
+    container = dep["spec"]["template"]["spec"]["containers"][0]
+    return {entry["name"]: str(entry.get("value", "")) for entry in container.get("env", [])}
+
+
+def test_time_services_use_env_driven_service_addrs_without_url_schemes() -> None:
+    docs = _render("base")
+    time_server_env = _deployment_env(docs, "time-server")
+    interval_server_env = _deployment_env(docs, "time-interval-server")
+    interval_client_env = _deployment_env(docs, "time-interval-client")
+
+    assert interval_server_env["TIME_SERVER_ADDR"] == "time-server:8080"
+    assert "TIME_SERVER_URL" not in interval_server_env
+    assert interval_client_env["TIME_INTERVAL_SERVER_ADDR"] == "time-interval-server:8081"
+    assert "TIME_INTERVAL_SERVER_URL" not in interval_client_env
+
+    for env in (time_server_env, interval_server_env, interval_client_env):
+        assert env["OTEL_EXPORTER_OTLP_ENDPOINT"] == "tempo:4318"
+        for value in env.values():
+            assert "://" not in value
+
+
+def test_time_service_ports_declare_http_for_istio() -> None:
+    docs = _render("base")
+    services = {s["metadata"]["name"]: s for s in _by_kind(docs, "Service")}
+    assert {"time-server", "time-interval-server"} <= set(services)
+    for name in ("time-server", "time-interval-server"):
+        ports = services[name]["spec"]["ports"]
+        assert ports
+        for port in ports:
+            port_name = port["name"]
+            assert port_name == "http" or port_name.startswith("http-")
+            assert port.get("appProtocol") == "http"
+
+
+@pytest.mark.parametrize(
+    ("overlay", "expected_distro"),
+    [
+        ("fedora-coreos", "fedora-coreos"),
+        ("fedora-coreos-ha", "fedora-coreos"),
+        ("nixos", "nixos"),
+        ("ubuntu-core", "ubuntu-core"),
+    ],
+)
+def test_app_overlays_patch_os_distro_on_every_time_service(overlay: str, expected_distro: str) -> None:
+    docs = _render(f"overlays/{overlay}")
+    for name in ("time-server", "time-interval-server", "time-interval-client"):
+        env = _deployment_env(docs, name)
+        assert env["OS_DISTRO"] == expected_distro

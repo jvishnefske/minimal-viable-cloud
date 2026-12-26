@@ -38,12 +38,13 @@ jobs:
             tofu validate
           '
 
-      - name: Go vet & build
+      - name: Go vet, test & build
         run: |
           nix develop --command bash -c '
             set -euo pipefail
             cd services
             go vet ./...
+            go test -v ./...
             go build ./...
           '
 
