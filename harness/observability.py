@@ -49,6 +49,11 @@ def _dict_list(container: Any, key: str) -> list[dict[str, Any]]:
     return [item for item in items if isinstance(item, dict)]
 
 
+def _batch_spans(batch: dict[str, Any]) -> list[dict[str, Any]]:
+    """All span dicts across a batch's scopeSpans."""
+    return [span for scope_spans in _dict_list(batch, "scopeSpans") for span in _dict_list(scope_spans, "spans")]
+
+
 def _span_is_proxy(span: dict[str, Any]) -> bool:
     for key, text in _string_attrs(span.get("attributes")):
         if (key == "component" and text == "proxy") or (key == "upstream_cluster" and text):
@@ -87,15 +92,13 @@ def extract_trace_details(trace_json: dict[str, Any]) -> TraceSummary:
     for batch in _dict_list(trace_json, "batches"):
         svc_name, batch_distros, batch_is_istio = _batch_resource(batch)
         distros |= batch_distros
-        if svc_name:
-            services.add(svc_name)
-        for scope_spans in _dict_list(batch, "scopeSpans"):
-            for span in _dict_list(scope_spans, "spans"):
-                name = span.get("name")
-                if isinstance(name, str) and name:
-                    span_names.add(name)
-                if svc_name and (batch_is_istio or _span_is_proxy(span)):
-                    proxy_services.add(svc_name)
+        spans = _batch_spans(batch)
+        span_names.update(name for span in spans if isinstance(name := span.get("name"), str) and name)
+        if not svc_name:
+            continue
+        services.add(svc_name)
+        if spans and (batch_is_istio or any(_span_is_proxy(span) for span in spans)):
+            proxy_services.add(svc_name)
 
     return TraceSummary(
         services=frozenset(services),
