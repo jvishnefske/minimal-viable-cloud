@@ -29,14 +29,13 @@ jobs:
       - name: OpenTofu format & validate
         run: |
           nix develop --command tofu fmt -check -recursive iac/terraform
-          nix develop --command bash -c '
-            set -euo pipefail
+          nix develop --command bash -euo pipefail <<'EOF'
             tmp=$(mktemp -d)
             cp -r iac "$tmp/iac"
             cd "$tmp/iac/terraform"
             tofu init -backend=false -input=false
             tofu validate
-          '
+          EOF
 
       - name: Go vet, test & build
         run: |
@@ -54,5 +53,18 @@ jobs:
             --cov=scripts.compare_os_sloc \
             --cov=harness.airgap_http_server \
             --cov=harness.tls \
+            --cov=minimal_viable_cloud \
             --cov-report=term-missing \
             --cov-fail-under=80
+
+      - name: Package build & uvx smoke test
+        run: |
+          nix develop --command bash -euo pipefail <<'EOF'
+            tmp=$(mktemp -d)
+            trap 'rm -rf "$tmp"' EXIT
+            uv build --out-dir "$tmp/dist"
+            wheel=$(ls "$tmp/dist"/minimal_viable_cloud-*.whl)
+            uvx --from "$wheel" mvc version
+            uvx --from "$wheel" mvc doctor --json
+            uvx --from "$wheel" mvc init "$tmp/cluster" --servers 3 --os nixos
+          EOF

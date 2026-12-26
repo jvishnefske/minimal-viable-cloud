@@ -1,23 +1,103 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
 [project]
 name = "minimal-viable-cloud"
 version = "0.1.0"
-description = "Airgapped IaC (Butane -> Ignition -> Terraform + Istio + Gitless Flux) and pytest suite for Proxmox VE + Ceph"
+description = "Airgapped IaC (Butane -> Ignition -> Terraform + Istio + Gitless Flux) and mvc CLI for on-prem and hybrid Kubernetes"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "playwright>=1.48",
+    "typer>=0.12",
+    "pydantic>=2.0",
     "pyyaml>=6.0",
-    "requests>=2.32",
 ]
 
 [project.optional-dependencies]
+aws = [
+    "boto3>=1.34",
+]
+gcp = [
+    "google-cloud-compute>=1.18",
+]
+azure = [
+    "azure-mgmt-compute>=30.0",
+]
+harness = [
+    "playwright>=1.48",
+    "requests>=2.32",
+]
 dev = [
+    "playwright>=1.48",
+    "requests>=2.32",
     "pytest>=8.0",
     "pytest-cov>=5.0",
     "ruff>=0.8",
 ]
 
+[project.scripts]
+mvc = "minimal_viable_cloud.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/jvishnefske/minimal-viable-cloud"
+Repository = "https://github.com/jvishnefske/minimal-viable-cloud"
+
+[tool.hatch.build.targets.wheel]
+only-include = [
+    "src/minimal_viable_cloud",
+    "iac/butane",
+    "iac/cloud-init",
+    "iac/gitops",
+    "iac/nixos",
+    "iac/terraform",
+    "manifests/base",
+    "manifests/infra",
+    "manifests/overlays",
+    "manifests/istio-operator.yaml",
+]
+exclude = [
+    "**/.terraform/**",
+    "**/.generated/**",
+    "**/__pycache__/**",
+    "**/*.pyc",
+    "**/*.tfstate*",
+    "**/*.tfvars",
+    "**/*.tfvars.json",
+    "**/*.qcow2",
+    "**/*.img",
+    "**/*.iso",
+    "**/*.tar",
+]
+
+[tool.hatch.build.targets.wheel.sources]
+"src" = ""
+"iac" = "minimal_viable_cloud/templates/iac"
+"manifests" = "minimal_viable_cloud/templates/manifests"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/iac",
+    "/manifests",
+    "/pyproject.toml",
+    "/README.md",
+    "/AGENTS.md",
+]
+exclude = [
+    "**/.terraform/**",
+    "**/.generated/**",
+    "**/__pycache__/**",
+    "**/*.pyc",
+    "**/*.tfstate*",
+    "**/*.tfvars",
+    "**/*.tfvars.json",
+    "airgap-bundle/**",
+    "output/**",
+]
+
 [tool.pytest.ini_options]
-pythonpath = ["."]
+pythonpath = [".", "src"]
 testpaths = ["tests"]
 addopts = "-v -s --tb=short"
 log_cli = true
