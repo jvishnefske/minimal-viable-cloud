@@ -197,7 +197,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          istioctl install -y -f manifests/istio-operator.yaml
+          istioctl install -y --verify -f manifests/istio-operator.yaml
           kubectl -n istio-system rollout status deployment/istiod --timeout=180s
 
           flux install \
