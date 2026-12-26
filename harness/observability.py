@@ -31,34 +31,37 @@ DASHBOARD_VIEWPORT_HEIGHT = 960
 MIN_DASHBOARD_WIDTH = 1280
 MAX_DASHBOARD_WIDTH = 1600
 MAX_DASHBOARD_WEBP_BYTES = 300_000
+_PANEL_MTLS_STRICT = "mTLS STRICT"
+_PANEL_P99_LATENCY = "p99 latency"
+_GRAFANA_DS_QUERY_PATH = "/api/ds/query"
 DASHBOARD_REQUIRED_TITLES: tuple[str, ...] = (
     "mvc version",
-    "mTLS STRICT",
+    _PANEL_MTLS_STRICT,
     "Flux Ready",
     "Capabilities",
     "Sidecar-injected pods",
     "Request rate",
-    "p99 latency",
+    _PANEL_P99_LATENCY,
     "Traces (Tempo)",
     "Request rate by destination",
 )
 DASHBOARD_DATA_PANELS: tuple[str, ...] = (
-    "mTLS STRICT",
+    _PANEL_MTLS_STRICT,
     "Flux Ready",
     "Sidecar-injected pods",
     "Request rate",
-    "p99 latency",
+    _PANEL_P99_LATENCY,
     "Traces (Tempo)",
 )
 DASHBOARD_READY_PROMQL: tuple[tuple[str, str], ...] = (
     ("request rate", ISTIO_RATE_PROMQL),
     (
-        "mTLS STRICT",
+        _PANEL_MTLS_STRICT,
         '100 * sum(istio_requests_total{reporter="destination",destination_workload=~"time-.*",connection_security_policy="mutual_tls"}) / sum(istio_requests_total{reporter="destination",destination_workload=~"time-.*"})',
     ),
     ("sidecar-injected pods", 'sum(up{job="istio-proxies"} == 1)'),
     (
-        "p99 latency",
+        _PANEL_P99_LATENCY,
         'histogram_quantile(0.99, sum by (le) (rate(istio_request_duration_milliseconds_bucket{reporter="destination",destination_workload=~"time-.*"}[1m])))',
     ),
     ("Tempo traces", "sum(tempo_ingester_traces_created_total) or sum(tempo_distributor_spans_received_total)"),
@@ -338,17 +341,7 @@ def wait_for_otel_trace(
             return wait_until(_check, wait_next, timeout_s, clock=clock, description=f"Tempo trace {trace_id}")
         if k8s_env is not None:
             return wait_with_process_stream(
-                [
-                    "kubectl",
-                    "-n",
-                    "mvc",
-                    "logs",
-                    "-f",
-                    _CLIENT_DEPLOYMENT,
-                    "-c",
-                    "time-interval-client",
-                    "--tail=0",
-                ],
+                _CLIENT_LOG_STREAM_CMD,
                 _check,
                 timeout_s,
                 env=k8s_env,
@@ -554,17 +547,7 @@ def wait_for_istio_metrics(
             return wait_until(_check, wait_next, timeout_s, clock=clock, description=_PROM_METRICS_DESC)
         if k8s_env is not None:
             return wait_with_process_stream(
-                [
-                    "kubectl",
-                    "-n",
-                    "mvc",
-                    "logs",
-                    "-f",
-                    _CLIENT_DEPLOYMENT,
-                    "-c",
-                    "time-interval-client",
-                    "--tail=0",
-                ],
+                _CLIENT_LOG_STREAM_CMD,
                 _check,
                 timeout_s,
                 env=k8s_env,
@@ -599,7 +582,7 @@ def capture_grafana_dashboard_screenshot(
         try:
             page = browser.new_context(viewport={"width": 1600, "height": 1000}).new_page()
             with page.expect_response(
-                lambda resp: "/api/ds/query" in resp.url and resp.status == 200,
+                lambda resp: _GRAFANA_DS_QUERY_PATH in resp.url and resp.status == 200,
                 timeout=60000,
             ):
                 page.goto(url, wait_until="domcontentloaded", timeout=60000)
@@ -779,7 +762,7 @@ def capture_release_dashboard_screenshot(
                 viewport={"width": DASHBOARD_VIEWPORT_WIDTH, "height": DASHBOARD_VIEWPORT_HEIGHT}
             ).new_page()
             with page.expect_response(
-                lambda resp: "/api/ds/query" in resp.url and resp.status == 200,
+                lambda resp: _GRAFANA_DS_QUERY_PATH in resp.url and resp.status == 200,
                 timeout=60000,
             ):
                 page.goto(url, wait_until="domcontentloaded", timeout=60000)
@@ -861,7 +844,7 @@ def capture_prometheus_query_screenshot(
         target_url = f"http://127.0.0.1:{grafana_port}/explore?schemaVersion=1&orgId=1&panes=" + urllib.parse.quote(
             json.dumps(panes, separators=(",", ":"))
         )
-        query_endpoint = "/api/ds/query"
+        query_endpoint = _GRAFANA_DS_QUERY_PATH
     log.info("Opening Prometheus query view for %s (rate=%.4f): %s", distro, observed, target_url)
 
     chromium_bin = _find_chromium()
