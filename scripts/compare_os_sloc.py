@@ -117,18 +117,13 @@ def count_file_sloc(path: Path) -> tuple[int, int]:
     return count_text_sloc(path.read_text(encoding="utf-8", errors="replace"), _syntax_for(path))
 
 
-def _within(base: str, candidate: str) -> bool:
-    """True when the real path candidate is base or lies below it (base must be a real path)."""
-    return os.path.commonpath([base, candidate]) == base
-
-
 def confine_root(requested: Path | str, allowed_bases: Sequence[Path | str]) -> Path:
     """Resolve a user-supplied repository root and require it to be an existing directory
     inside one of allowed_bases (after resolving symlinks and `..`)."""
     real = os.path.realpath(requested)
     for base in allowed_bases:
         real_base = os.path.realpath(base)
-        if _within(real_base, real):
+        if os.path.commonpath([real_base, real]) == real_base:
             if not os.path.isdir(real):
                 raise ValueError(f"--root {requested} is not a directory")
             return Path(real)
@@ -157,10 +152,9 @@ def _iter_source_files(root: Path, rel_paths: Sequence[Path | str]) -> list[Path
             if any(part in IGNORED_DIR_NAMES for part in p.parts):
                 continue
             real = os.path.realpath(p)
-            if os.path.commonpath([real_root, real]) != real_root or real in seen:
-                continue
-            seen.add(real)
-            files.append(Path(real))
+            if os.path.commonpath([real_root, real]) == real_root and real not in seen:
+                seen.add(real)
+                files.append(Path(real))
     return files
 
 
