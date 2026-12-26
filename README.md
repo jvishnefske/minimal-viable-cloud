@@ -1,0 +1,76 @@
+# Minimal Viable Cloud (MVC)
+
+On-prem Kubernetes with **Istio** service mesh and **gitless GitOps** (Flux pulling OCI artifacts), designed to run offline/airgapped on 1 to N servers and scale cleanly into hybrid cloud. Bring your HTTP/gRPC/Connect services; MVC handles immutable OS provisioning, `STRICT` mTLS, telemetry (Prometheus, Tempo, Grafana), and reproducible delivery without a Git server on prem.
+
+## 10-Minute Quickstart (No VM Required)
+
+Verify the repo, render the Kubernetes manifests, and validate Istio config offline (requires [Nix](https://nixos.org/) with flakes enabled):
+
+```bash
+# 1. Run fast unit tests and linters
+nix develop --command bash -c 'ruff check . && ruff format --check . && pytest -m unit -q'
+
+# 2. Render platform + app manifests and analyze Istio config offline
+nix develop --command bash -c '
+  tmp=$(mktemp -d) && trap "rm -rf $tmp" EXIT
+  kubectl kustomize manifests/infra > "$tmp/infra.yaml"
+  kubectl kustomize manifests/overlays/fedora-coreos > "$tmp/app.yaml"
+  istioctl analyze --use-kube=false --all-namespaces "$tmp/infra.yaml" "$tmp/app.yaml"
+'
+```
+
+Ready to boot your first 1-server cluster on Proxmox + Ceph? Follow [docs/getting-started.md](docs/getting-started.md).
+
+## Choose Your Deployment Size
+
+| Servers | Control Plane & HA Reality | Best For | Current IaC Status |
+|---|---|---|---|
+| **1** | **No HA.** Single node runs k3s/MicroK8s + workloads; any reboot or hardware fault is downtime. | Lab, edge, first deploy | Supported (`fedora-coreos`, `ubuntu-core`, `nixos`) |
+| **2** | **No etcd quorum.** A 2-node embedded-etcd cluster needs 2/2 for writes — losing *either* server halts cluster writes (worse control-plane availability than 1 server). | Avoid for HA; use 1 or 3 | Documented only ([docs/topologies.md](docs/topologies.md)) |
+| **3** | **Minimum HA.** 3-node embedded etcd tolerates 1 server loss with full quorum; 2 losses keep existing pods serving read-only data plane while writes pause. | Production on-prem baseline | Supported (`fedora-coreos-ha` + rolling test) |
+| **N (4+)** | **Scale-out HA.** Keep a 3-server (or 5-server) control plane and add dedicated worker nodes for workload capacity. | Growing fleets | Planned ([docs/roadmap.md](docs/roadmap.md)) |
+
+See [docs/topologies.md](docs/topologies.md) for diagrams, failure modes, sizing, and ports.
+
+## What "Gitless GitOps" Means Here
+
+- **No Git server or Git credentials on prem:** Clusters never need SSH keys, PATs, or network access to GitHub/GitLab.
+- **OCI artifacts as the delivery unit:** CI renders manifests (`kubectl kustomize`) and pushes them to an OCI registry (`flux push artifact`). Each cluster reconciles via Flux `OCIRepository` + `Kustomization` ([iac/gitops/flux-infra.yaml.tftpl](iac/gitops/flux-infra.yaml.tftpl), [iac/gitops/flux-app.yaml.tftpl](iac/gitops/flux-app.yaml.tftpl)).
+- **Promotion by tag/digest:** Promote a tested build from staging to production by re-tagging or updating the OCI reference — no branch-merge drift. Flux supports cosign/notation signature verification on `OCIRepository`; the local airgap test harness currently uses an unsigned local registry ([docs/roadmap.md](docs/roadmap.md)).
+
+## What Istio Gives You (In Plain Words)
+
+- **Automatic mTLS (`STRICT`):** Every pod gets an Envoy sidecar that encrypts and authenticates pod-to-pod traffic automatically. Your app speaks plain HTTP locally and never manages TLS certificates.
+- **Zero-code telemetry:** Envoy emits Prometheus request metrics, JSON access logs, and OpenTelemetry traces to Tempo + Grafana out of the box.
+- **Built-in resilience:** Retries, timeouts, and outlier detection (circuit breaking) live in `VirtualService` and `DestinationRule`, not copy-pasted into every service.
+
+## Glossary
+
+| Term | Plain Meaning |
+|---|---|
+| **Gitless GitOps** | Reconciling cluster state from versioned OCI artifacts instead of pulling from a Git repo. |
+| **OCI artifact** | A tarball of rendered YAML manifests stored in a container registry alongside container images. |
+| **Flux `OCIRepository`** | Flux resource that polls an OCI registry tag/digest and verifies its integrity before applying. |
+| **Sidecar (`istio-proxy`)** | Envoy proxy injected alongside your app container to handle mTLS, routing, and telemetry. |
+| **mTLS (`STRICT`)** | Mutual TLS where both client and server proxies verify each other's cluster-issued identity. |
+| **etcd quorum** | Majority (`floor(N/2) + 1`) of control-plane nodes required for Kubernetes API writes (2 of 3). |
+| **Kustomize overlay** | Environment-specific YAML patches layered on top of shared `manifests/base/`. |
+
+## Troubleshooting Top 10
+
+1. **Pod shows `1/1` instead of `2/2`:** Namespace is missing `istio-injection: enabled` (or pods started before labeling — run `kubectl rollout restart`).
+2. **Calls fail with TLS / 503 under `STRICT` mTLS:** App code is calling `https://` in-mesh; switch to plain `http` (`host:port` via [services/internal/serviceurl](services/internal/serviceurl/serviceurl.go)) so Envoy originates mTLS.
+3. **No L7 metrics or retries for a new service:** Kubernetes `Service` port lacks `name: http-*` and `appProtocol: http` ([docs/onboarding-istio.md](docs/onboarding-istio.md)).
+4. **Missing spans in Tempo:** App did not forward W3C `traceparent` headers or `OTEL_EXPORTER_OTLP_ENDPOINT` is unset.
+5. **`istioctl analyze` says "No validation issues" on broken YAML:** Pass `--all-namespaces` (or `-n mvc`); offline analysis defaults to `default`.
+6. **Flux `mvc-app` stuck waiting:** `mvc-app` has `dependsOn: mvc-infra`; check `kubectl -n flux-system get kustomization,ocirepository`.
+7. **2-node cluster hangs on `kubectl apply`:** One node down breaks 2-node etcd quorum; deploy 1 or 3 servers ([docs/topologies.md](docs/topologies.md)).
+8. **ImagePullBackOff airgapped:** Image missing from `airgap-bundle/oci-images/` or `imagePullPolicy` is `Always` instead of `IfNotPresent`.
+9. **`tofu init` fails offline:** Pass `-plugin-dir=airgap-bundle/terraform-plugins` (see [DESIGN.md](DESIGN.md)).
+10. **Leftover VM overlays after an interrupted e2e run:** Clean up with `rm -rf output/session`.
+
+## Where to Go Next
+
+- **Onboarding guides:** [docs/getting-started.md](docs/getting-started.md) · [docs/topologies.md](docs/topologies.md) · [docs/onboarding-istio.md](docs/onboarding-istio.md) · [docs/adding-a-service.md](docs/adding-a-service.md) · [docs/hybrid-cloud.md](docs/hybrid-cloud.md) · [docs/roadmap.md](docs/roadmap.md)
+- **Architecture & airgap internals:** [DESIGN.md](DESIGN.md)
+- **Repo layout:** [iac/](iac/README.md) (Terraform, Butane, NixOS, Flux templates) · [manifests/](manifests/README.md) (Kustomize infra, base, overlays) · [services/](services/README.md) (Go Connect RPC example services) · [harness/](harness/README.md) (Proxmox + Ceph test harness) · [tests/](tests/README.md) (unit, e2e, rolling HA tests) · [fuzz/](fuzz/README.md) (Atheris fuzz targets)
