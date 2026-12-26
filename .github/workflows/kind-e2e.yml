@@ -182,8 +182,12 @@ jobs:
           kind_node=$(python3 -m harness.kind_ci kind-node)
           kind create cluster --name "$KIND_CLUSTER_NAME" --image "$kind_node" --wait 120s
           kind load docker-image --name "$KIND_CLUSTER_NAME" docker.io/library/mvc-time-services:0.1.0
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
           while IFS=$'\t' read -r _ load_as; do
-            kind load docker-image --name "$KIND_CLUSTER_NAME" "$load_as"
+            docker save --platform linux/amd64 "$load_as" -o "$tmp/image.tar"
+            kind load image-archive --name "$KIND_CLUSTER_NAME" "$tmp/image.tar"
+            rm -f "$tmp/image.tar"
           done < <(python3 -m harness.kind_ci kind-load-entries)
 
       - name: Install Istio and Flux (ghcr.io/fluxcd/*)
