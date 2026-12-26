@@ -353,6 +353,10 @@ def prepare_flux_and_istio_manifests() -> list[str]:
     pilot_imgs = re.findall(r"image:\s*(docker\.io/istio/pilot:[^\s\"']+)", istio_full)
     if not pilot_imgs:
         raise RuntimeError("Could not detect istio/pilot image from istioctl manifest generate output")
+    pinned_tag = yaml.safe_load((MANIFESTS_DIR / "istio-operator.yaml").read_text(encoding="utf-8"))["spec"]["tag"]
+    stray = [img for img in pilot_imgs if img.split(":", 1)[1] != str(pinned_tag)]
+    if stray:
+        raise RuntimeError(f"istioctl generated {stray}, but manifests/istio-operator.yaml pins tag {pinned_tag}")
     for pimg in pilot_imgs:
         images.add(pimg)
         tag = pimg.split(":", 1)[1]
@@ -431,8 +435,36 @@ def prepare_terraform_providers() -> Path:
     return BUNDLE_TF_PLUGINS_DIR
 
 
+def prepare_pve_base_image(ssh_priv: Path, ssh_pub: str) -> tuple[Path, str]:
+    """Ensure the baked Proxmox VE base image is in the bundle; return the SSH keypair baked into it.
+
+    An image baked by an older layout under .cache/ is moved into the bundle together with its keypair.
+    """
+    legacy_pve = CACHE_DIR / PVE_BASE_IMAGE
+    legacy_ready = CACHE_DIR / "pve-base.v1.ready"
+    bundle_pve = BUNDLE_VM_DIR / PVE_BASE_IMAGE
+    bundle_pve_ready = BUNDLE_VM_DIR / "pve-base.v1.ready"
+    if bundle_pve.exists() and bundle_pve_ready.exists():
+        ensure_qcow2_compressed(bundle_pve)
+        return ssh_priv, ssh_pub
+    if not (legacy_pve.exists() and legacy_ready.exists()):
+        ensure_pve_base_image(ssh_priv, ssh_pub, out_dir=BUNDLE_VM_DIR)
+        return ssh_priv, ssh_pub
+
+    log.info("Moving already-baked Proxmox base image from %s -> %s", legacy_pve, bundle_pve)
+    shutil.move(str(legacy_pve), str(bundle_pve))
+    shutil.copy2(str(legacy_ready), str(bundle_pve_ready))
+    # Also reuse the SSH keypair that was baked into pve-base.qcow2.
+    legacy_ssh = CACHE_DIR / "ssh"
+    if not (legacy_ssh / "id_ed25519").exists():
+        return ssh_priv, ssh_pub
+    shutil.copy2(legacy_ssh / "id_ed25519", BUNDLE_SSH_DIR / "id_ed25519")
+    shutil.copy2(legacy_ssh / "id_ed25519.pub", BUNDLE_SSH_DIR / "id_ed25519.pub")
+    os.chmod(BUNDLE_SSH_DIR / "id_ed25519", 0o600)
+    return ensure_ssh_keypair(BUNDLE_SSH_DIR)
+
+
 def main() -> int:
-    skip_pve = "--skip-pve" in sys.argv
     for d in (
         BUNDLE_DIR,
         BUNDLE_VM_DIR,
@@ -449,26 +481,8 @@ def main() -> int:
     ssh_priv, ssh_pub = ensure_ssh_keypair(BUNDLE_SSH_DIR)
 
     # 2. Reuse already-baked PVE base image from legacy .cache/ if present, otherwise bake it
-    legacy_pve = CACHE_DIR / PVE_BASE_IMAGE
-    legacy_ready = CACHE_DIR / "pve-base.v1.ready"
-    bundle_pve = BUNDLE_VM_DIR / PVE_BASE_IMAGE
-    bundle_pve_ready = BUNDLE_VM_DIR / "pve-base.v1.ready"
-    if not skip_pve and not (bundle_pve.exists() and bundle_pve_ready.exists()):
-        if legacy_pve.exists() and legacy_ready.exists():
-            log.info("Moving already-baked Proxmox base image from %s -> %s", legacy_pve, bundle_pve)
-            shutil.move(str(legacy_pve), str(bundle_pve))
-            shutil.copy2(str(legacy_ready), str(bundle_pve_ready))
-            # Also reuse SSH keypair that was baked into pve-base.qcow2!
-            legacy_ssh = CACHE_DIR / "ssh"
-            if (legacy_ssh / "id_ed25519").exists():
-                shutil.copy2(legacy_ssh / "id_ed25519", BUNDLE_SSH_DIR / "id_ed25519")
-                shutil.copy2(legacy_ssh / "id_ed25519.pub", BUNDLE_SSH_DIR / "id_ed25519.pub")
-                os.chmod(BUNDLE_SSH_DIR / "id_ed25519", 0o600)
-                ssh_priv, ssh_pub = ensure_ssh_keypair(BUNDLE_SSH_DIR)
-        else:
-            ensure_pve_base_image(ssh_priv, ssh_pub, out_dir=BUNDLE_VM_DIR)
-    elif not skip_pve and bundle_pve.exists():
-        ensure_qcow2_compressed(bundle_pve)
+    if "--skip-pve" not in sys.argv:
+        ssh_priv, ssh_pub = prepare_pve_base_image(ssh_priv, ssh_pub)
 
     # 3. Guest VM base images (Fedora CoreOS, Ubuntu Core 26, and NixOS SquashFS)
     ensure_fedora_coreos_image(out_dir=BUNDLE_VM_DIR)

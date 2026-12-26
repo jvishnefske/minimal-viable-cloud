@@ -76,6 +76,7 @@ def test_flux_app_depends_on_infra() -> None:
         return next(d for d in yaml.safe_load_all(text) if d["kind"] == "Kustomization")
 
     infra, app = kustomization("infra"), kustomization("app")
-    assert infra["metadata"]["name"] == "mvc-infra" and "dependsOn" not in infra["spec"]
+    assert infra["metadata"]["name"] == "mvc-infra"
+    assert "dependsOn" not in infra["spec"]
     assert app["metadata"]["name"] == "mvc-app"
     assert app["spec"]["dependsOn"] == [{"name": "mvc-infra"}]

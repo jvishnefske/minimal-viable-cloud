@@ -34,7 +34,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       containers:
         - name: istio-proxy
-          image: auto
+          image: docker.io/istio/proxyv2:1.31.3
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
