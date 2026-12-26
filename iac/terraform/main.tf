@@ -47,6 +47,7 @@ module "fedora_coreos_ha" {
   ssh_private_key_path = var.ssh_private_key_path
   ssh_public_key       = local.ssh_public_key
   airgap_http_base     = var.airgap_http_base
+  airgap_ca_pem        = var.airgap_ca_pem
   enable_istio         = var.enable_istio
   oci_images           = var.oci_images
 }
@@ -93,6 +94,7 @@ module "nixos" {
   ssh_private_key_path = var.ssh_private_key_path
   ssh_public_key       = local.ssh_public_key
   airgap_http_base     = var.airgap_http_base
+  airgap_ca_pem        = var.airgap_ca_pem
   enable_istio         = var.enable_istio
   oci_images           = var.oci_images
   cluster_token        = var.cluster_token

@@ -134,12 +134,14 @@ resource "null_resource" "k3s_bootstrap" {
         done
         sudo k3s kubectl get nodes
 
+        printf '%s\n' '${trimspace(var.airgap_ca_pem)}' > /tmp/airgap-ca.pem
+
         for img in ${join(" ", var.oci_images)}; do
           case "$img" in
             *calico*|*coredns*|*pause*) continue ;;
           esac
           for attempt in 1 2 3; do
-            if curl -fsSL "${var.airgap_http_base}/oci-images/$img" | sudo k3s ctr images import -; then
+            if curl -fsSL --cacert /tmp/airgap-ca.pem "${var.airgap_http_base}/oci-images/$img" | sudo k3s ctr images import -; then
               break
             fi
             sleep 3

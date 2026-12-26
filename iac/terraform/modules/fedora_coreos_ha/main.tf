@@ -17,6 +17,7 @@ data "external" "ignition" {
       hostname         = each.value.name
       enable_istio     = tostring(var.enable_istio)
       airgap_http_base = var.airgap_http_base
+      airgap_ca_pem    = var.airgap_ca_pem
     })
   }
 }
