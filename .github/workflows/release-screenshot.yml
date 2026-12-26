@@ -1,0 +1,116 @@
+name: Release Dashboard Screenshot
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to capture and attach dashboard screenshots for (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  resolve:
+    name: Resolve release tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      checkout-ref: ${{ steps.detect.outputs.checkout_ref }}
+    steps:
+      - name: Validate release tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            target="$INPUT_TAG"
+          else
+            target="$REF_NAME"
+          fi
+          if [[ ! "$target" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '${target}' (expected vMAJOR.MINOR.PATCH)" >&2
+            exit 1
+          fi
+          echo "tag=${target}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out target tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+
+      - name: Determine kind-e2e checkout ref
+        id: detect
+        env:
+          TARGET_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -f ci/images.lock ] && [ -f tests/test_kind_dashboard_screenshot.py ]; then
+            echo "checkout_ref=${TARGET_TAG}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Tag ${TARGET_TAG} predates the kind-e2e screenshot harness; using workflow branch ref to backfill ${TARGET_TAG}."
+            echo "checkout_ref=" >> "$GITHUB_OUTPUT"
+          fi
+
+  screenshot:
+    name: Capture kind Grafana dashboard screenshot
+    needs: [resolve]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/kind-e2e.yml
+    with:
+      ref: ${{ needs.resolve.outputs.checkout-ref }}
+      artifact-name: mvc-dashboard-${{ needs.resolve.outputs.tag }}
+
+  attach-release:
+    name: Attach screenshots to GitHub Release
+    needs: [resolve, screenshot]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download dashboard screenshot artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mvc-dashboard-${{ needs.resolve.outputs.tag }}
+          path: output
+
+      - name: Create or update GitHub Release with dashboard screenshots
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          test -s output/mvc-dashboard.webp
+          test -s output/mvc-dashboard.png
+
+          mkdir -p staging
+          cp output/mvc-dashboard.webp "staging/mvc-dashboard-${TAG}.webp"
+          cp output/mvc-dashboard.png "staging/mvc-dashboard-${TAG}.png"
+          cp output/mvc-dashboard.webp "staging/mvc-dashboard.webp"
+
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GH_REPO" --clobber \
+              "staging/mvc-dashboard-${TAG}.webp" \
+              "staging/mvc-dashboard-${TAG}.png" \
+              "staging/mvc-dashboard.webp"
+          else
+            gh release create "$TAG" \
+              --repo "$GH_REPO" \
+              --verify-tag \
+              --generate-notes \
+              "staging/mvc-dashboard-${TAG}.webp" \
+              "staging/mvc-dashboard-${TAG}.png" \
+              "staging/mvc-dashboard.webp"
+          fi

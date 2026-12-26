@@ -5,6 +5,18 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Optional git ref (tag, branch, or SHA) to check out and test
+        type: string
+        required: false
+        default: ""
+      artifact-name:
+        description: Name of the uploaded Grafana dashboard screenshot artifact
+        type: string
+        required: false
+        default: mvc-dashboard-screenshot
 
 permissions:
   contents: read
@@ -49,6 +61,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ steps.fork-guard.outcome == 'skipped' }}
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -73,11 +86,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .venv
-          key: kind-e2e-venv-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+          key: kind-e2e-venv-${{ runner.os }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}
 
       - name: Sync Python test dependencies
-        if: ${{ steps.fork-guard.outcome == 'skipped' && steps.cache-venv.outputs.cache-hit != 'true' }}
-        run: uv sync --frozen --no-build --extra dev --no-install-project
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
+        run: uv sync --frozen --extra dev --extra test
 
       - name: Restore CLI tools cache
         if: ${{ steps.fork-guard.outcome == 'skipped' }}
@@ -221,6 +234,38 @@ jobs:
         run: |
           set -euo pipefail
           .venv/bin/pytest -m kind
+
+      - name: Ensure Chromium is available for Playwright
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
+        run: |
+          set -euo pipefail
+          if command -v google-chrome >/dev/null 2>&1; then
+            echo "CHROMIUM_EXECUTABLE=$(command -v google-chrome)" >> "$GITHUB_ENV"
+          elif command -v chromium >/dev/null 2>&1; then
+            echo "CHROMIUM_EXECUTABLE=$(command -v chromium)" >> "$GITHUB_ENV"
+          else
+            .venv/bin/playwright install --with-deps chromium
+            chromium_path=$(.venv/bin/python -c 'from playwright.sync_api import sync_playwright
+            with sync_playwright() as p:
+                print(p.chromium.executable_path)')
+            echo "CHROMIUM_EXECUTABLE=${chromium_path}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Capture Grafana dashboard screenshot
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
+        run: |
+          set -euo pipefail
+          .venv/bin/pytest -m e2e_kind
+
+      - name: Upload Grafana dashboard screenshots
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-name || 'mvc-dashboard-screenshot' }}
+          path: |
+            output/mvc-dashboard.png
+            output/mvc-dashboard.webp
+          if-no-files-found: error
 
       - name: Collect cluster diagnostics on failure
         if: ${{ failure() && steps.fork-guard.outcome == 'skipped' }}
