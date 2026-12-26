@@ -1,0 +1,41 @@
+# Pinned third-party container images mirrored from upstream into ghcr.io/jvishnefske/mirror/...
+# by .github/workflows/mirror-images.yml.
+#
+# kind-e2e.yml pulls ONLY from ghcr.io (never docker.io directly). Keep tags in sync with
+# manifests/istio-operator.yaml, manifests/infra/*.yaml, and harness/config.py (checked by unit tests).
+
+[images.kind_node]
+source = "docker.io/kindest/node:v1.35.8"
+digest = "sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0"
+mirror = "ghcr.io/jvishnefske/mirror/kindest/node:v1.35.8"
+load_as = ""
+
+[images.istio_pilot]
+source = "docker.io/istio/pilot:1.31.3"
+digest = "sha256:6ad1e816c4d4767ba3f30a6286a96d121851ddb23d33e20736758acb5f3f4ea9"
+mirror = "ghcr.io/jvishnefske/mirror/istio/pilot:1.31.3"
+load_as = "docker.io/istio/pilot:1.31.3"
+
+[images.istio_proxyv2]
+source = "docker.io/istio/proxyv2:1.31.3"
+digest = "sha256:eb74eacea98d3fb1e239ea84016085155478586a554158676b9b67d960151084"
+mirror = "ghcr.io/jvishnefske/mirror/istio/proxyv2:1.31.3"
+load_as = "docker.io/istio/proxyv2:1.31.3"
+
+[images.prometheus]
+source = "docker.io/prom/prometheus:v2.55.1"
+digest = "sha256:2659f4c2ebb718e7695cb9b25ffa7d6be64db013daba13e05c875451cf51b0d3"
+mirror = "ghcr.io/jvishnefske/mirror/prom/prometheus:v2.55.1"
+load_as = "docker.io/prom/prometheus:v2.55.1"
+
+[images.grafana]
+source = "docker.io/grafana/grafana:11.3.0"
+digest = "sha256:a0f881232a6fb71a0554a47d0fe2203b6888fe77f4cefb7ea62bed7eb54e13c3"
+mirror = "ghcr.io/jvishnefske/mirror/grafana/grafana:11.3.0"
+load_as = "docker.io/grafana/grafana:11.3.0"
+
+[images.tempo]
+source = "docker.io/grafana/tempo:2.6.1"
+digest = "sha256:ef4384fce6e8ad22b95b243d8fc165628cda655376fd50e7850536ad89d71d50"
+mirror = "ghcr.io/jvishnefske/mirror/grafana/tempo:2.6.1"
+load_as = "docker.io/grafana/tempo:2.6.1"

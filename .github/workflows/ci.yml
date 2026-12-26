@@ -39,13 +39,33 @@ jobs:
 
       - name: Go vet, test & build
         run: |
-          nix develop --command bash -c '
-            set -euo pipefail
-            cd services
-            go vet ./...
-            go test -v ./...
-            go build ./...
-          '
+          nix develop --command bash <<'EOF'
+          set -euo pipefail
+          cd services
+          go vet ./...
+          go test -v ./...
+          go build ./...
+          EOF
+
+      - name: Istio manifest validate & analyze (offline)
+        run: |
+          nix develop --command bash <<'EOF'
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          istioctl validate -f manifests/istio-operator.yaml
+          python3 -m harness.kind_ci mesh-config > "$tmp/meshconfig.yaml"
+          mapfile -t yamls < <(find manifests -name "*.yaml" | sort)
+          istioctl analyze -A --use-kube=false --failure-threshold Warning \
+            --meshConfigFile "$tmp/meshconfig.yaml" "${yamls[@]}"
+          kubectl kustomize manifests/infra > "$tmp/infra.yaml"
+          for target in base overlays/fedora-coreos overlays/fedora-coreos-ha overlays/nixos overlays/ubuntu-core; do
+            out="$tmp/${target//\//_}.yaml"
+            kubectl kustomize "manifests/$target" > "$out"
+            istioctl analyze -A --use-kube=false --failure-threshold Warning \
+              --meshConfigFile "$tmp/meshconfig.yaml" "$tmp/infra.yaml" "$out"
+          done
+          EOF
 
       - name: Unit tests with coverage floor
         run: |

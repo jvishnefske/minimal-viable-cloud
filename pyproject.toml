@@ -105,6 +105,7 @@ log_cli_level = "INFO"
 log_cli_format = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 markers = [
     "e2e: full nested-KVM Proxmox + Ceph end-to-end tests",
+    "kind: lightweight kind-based Kubernetes + Istio + Flux end-to-end tests",
     "rolling: 3-node HA rolling host power-off resilience test (rolling.md)",
     "unit: fast unit tests requiring no VM or network",
 ]
