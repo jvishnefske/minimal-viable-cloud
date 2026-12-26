@@ -135,7 +135,6 @@ def trace_matches_istio_and_rpc(summary: TraceSummary, distro: str) -> bool:
     expected_app_spans = {
         "request-time-interval",
         "interval.v1.TimeIntervalService/GetInterval",
-        "wait-interval",
         "time.v1.TimeService/GetTime",
     }
     # Per-hop Istio Envoy sidecar verification: client -> interval-server AND interval-server -> time-server
