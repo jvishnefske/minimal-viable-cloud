@@ -6,6 +6,7 @@ locals {
     hostname         = var.vm_name
     enable_istio     = tostring(var.enable_istio)
     airgap_http_base = var.airgap_http_base
+    airgap_ca_pem    = var.airgap_ca_pem
   })
   ignition_file_name = "fcos-${var.vm_id}.ign"
 }
@@ -114,13 +115,14 @@ resource "null_resource" "k3s_bootstrap" {
       ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${var.vm_ip} bash -s <<'REMOTE'
         set -euxo pipefail
         grep -q "CoreOS" /etc/os-release
+        test -s /etc/mvc/airgap-ca.pem
         sudo setenforce 0 || true
         sudo mkdir -p /usr/local/bin /var/lib/rancher/k3s/agent/images
-        sudo curl -fsSL "${var.airgap_http_base}/k3s/k3s" -o /usr/local/bin/k3s
+        sudo curl --cacert /etc/mvc/airgap-ca.pem -fsSL "${var.airgap_http_base}/k3s/k3s" -o /usr/local/bin/k3s
         sudo chmod +x /usr/local/bin/k3s
-        sudo curl -fsSL "${var.airgap_http_base}/k3s/k3s-airgap-images-amd64.tar.zst" \
+        sudo curl --cacert /etc/mvc/airgap-ca.pem -fsSL "${var.airgap_http_base}/k3s/k3s-airgap-images-amd64.tar.zst" \
           -o /var/lib/rancher/k3s/agent/images/k3s-airgap-images-amd64.tar.zst
-        curl -fsSL "${var.airgap_http_base}/k3s/k3s-install.sh" -o /tmp/k3s-install.sh
+        curl --cacert /etc/mvc/airgap-ca.pem -fsSL "${var.airgap_http_base}/k3s/k3s-install.sh" -o /tmp/k3s-install.sh
         chmod +x /tmp/k3s-install.sh
 
         sudo env \
@@ -138,7 +140,7 @@ resource "null_resource" "k3s_bootstrap" {
         sudo /usr/local/bin/k3s kubectl get nodes
 
         for img in ${join(" ", var.oci_images)}; do
-          curl -fsSL "${var.airgap_http_base}/oci-images/$img" | sudo /usr/local/bin/k3s ctr images import -
+          curl --cacert /etc/mvc/airgap-ca.pem -fsSL "${var.airgap_http_base}/oci-images/$img" | sudo /usr/local/bin/k3s ctr images import -
         done
       REMOTE
     EOT

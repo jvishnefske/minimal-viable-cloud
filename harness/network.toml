@@ -1,0 +1,22 @@
+# Address plan for the airgapped Proxmox VE bridge and its nested guest VMs.
+#
+# This file is the single source of truth for every address the harness hands to
+# dnsmasq, the airgap artifact server, the OCI registry, Ceph and the guest VMs.
+# Point MVC_NETWORK_CONFIG at another file with the same keys to use a different plan.
+
+[bridge]
+name = "vmbr0"
+subnet = "10.20.0.0/24"
+gateway = "10.20.0.1"
+dhcp_first = "10.20.0.50"
+dhcp_last = "10.20.0.150"
+
+[guests.fedora-coreos]
+name = "fcos-node"
+mac = "52:54:00:12:34:10"
+ip = "10.20.0.10"
+
+[guests.ubuntu-core]
+name = "ucore-node"
+mac = "52:54:00:12:34:20"
+ip = "10.20.0.20"

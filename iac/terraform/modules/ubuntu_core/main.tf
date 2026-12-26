@@ -174,7 +174,7 @@ resource "null_resource" "microk8s_bootstrap" {
       ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${var.vm_ip} bash -s <<'REMOTE'
         set -euxo pipefail
         sudo microk8s status --wait-ready --timeout 240
-        sudo microk8s enable dns:10.20.0.1
+        sudo microk8s enable dns:${var.dns_server}
 
         for i in $(seq 1 60); do
           if sudo microk8s kubectl get nodes --no-headers 2>/dev/null | grep -q ' Ready ' && \

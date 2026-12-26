@@ -53,12 +53,24 @@ Each OS test executes 5 minimal steps outside `iac/`:
 | `MVC_PVE_RAM_MB` | `16384` | RAM (MiB) allocated to the Proxmox VE VM |
 | `MVC_PVE_CPUS` | `8` | vCPUs allocated to the Proxmox VE VM |
 | `MVC_K3S_VERSION` | *(latest)* | Optional pinned k3s release tag for `prepare_airgap_bundle.py` |
+| `MVC_NETWORK_CONFIG` | `harness/network.toml` | Bridge subnet, DHCP pool and guest IP/MAC address plan |
+
+### Session TLS
+Each test session creates a throwaway CA ([harness/tls.py](harness/tls.py)) and issues two server
+certificates from it: one for the airgap artifact server on the Proxmox bridge
+([harness/airgap_http_server.py](harness/airgap_http_server.py), HTTPS on port 8090) and one for the
+Proxmox VE API (installed as `pveproxy-ssl.pem`). The harness verifies the API against that CA, and
+Fedora CoreOS receives the CA through Ignition (`/etc/mvc/airgap-ca.pem`) and downloads k3s and the OCI
+images with `curl --cacert`. `openssl` from the dev shell is required.
 
 ## Running
 
 ```bash
 # Fast unit tests & linters (no KVM required)
-nix develop --command pytest -m unit --cov=scripts.compare_os_sloc --cov=tests.iac_helpers --cov=harness.observability
+nix develop --command pytest -m unit --cov=scripts.compare_os_sloc --cov=harness.airgap_http_server --cov=harness.tls
+
+# Fuzz targets, 60 s each (setup in fuzz/README.md)
+PYTHONPATH=. .venv-fuzz/bin/python fuzz/fuzz_sloc.py /tmp/corpus-sloc -max_total_time=60
 
 # Full airgapped end-to-end suite (Proxmox + Ceph + Fedora CoreOS + Ubuntu Core 26)
 nix develop --command pytest

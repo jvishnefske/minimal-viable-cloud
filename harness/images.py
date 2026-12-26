@@ -29,12 +29,15 @@ from harness.config import (
     BUNDLE_VM_DIR,
     CACHE_DIR,
     DEBIAN_CLOUD_URL,
+    DNSMASQ_CONF_MARKER,
     FCOS_STREAM_URL,
     PVE_BRIDGE,
     PVE_BRIDGE_IP,
     PVE_FQDN,
     PVE_HOSTNAME,
+    PVE_PREFIX_LEN,
     UBUNTU_CORE_URL,
+    with_dnsmasq_conf,
 )
 
 log = logging.getLogger(__name__)
@@ -352,13 +355,13 @@ def ensure_pve_base_image(
 
             auto {PVE_BRIDGE}
             iface {PVE_BRIDGE} inet static
-                address {PVE_BRIDGE_IP}/24
+                address {PVE_BRIDGE_IP}/{PVE_PREFIX_LEN}
                 bridge-ports none
                 bridge-stp off
                 bridge-fd 0
             EOF
 
-            ifup {PVE_BRIDGE} || (ip link add name {PVE_BRIDGE} type bridge && ip addr add {PVE_BRIDGE_IP}/24 dev {PVE_BRIDGE} && ip link set {PVE_BRIDGE} up)
+            ifup {PVE_BRIDGE} || (ip link add name {PVE_BRIDGE} type bridge && ip addr add {PVE_BRIDGE_IP}/{PVE_PREFIX_LEN} dev {PVE_BRIDGE} && ip link set {PVE_BRIDGE} up)
 
             curl -fsSL https://enterprise.proxmox.com/debian/proxmox-release-bookworm.gpg \
               -o /etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg
@@ -413,14 +416,7 @@ def ensure_pve_base_image(
             EOF
 
             cat > /etc/dnsmasq.d/mvc-vmbr0.conf <<'EOF'
-            port=0
-            interface={PVE_BRIDGE}
-            bind-interfaces
-            dhcp-range=10.20.0.50,10.20.0.150,12h
-            dhcp-option=option:router,{PVE_BRIDGE_IP}
-            dhcp-option=option:dns-server,{PVE_BRIDGE_IP}
-            dhcp-host=52:54:00:12:34:10,10.20.0.10,fcos-node
-            dhcp-host=52:54:00:12:34:20,10.20.0.20,ucore-node
+            {DNSMASQ_CONF_MARKER}
             EOF
 
             mkdir -p /var/lib/vz/snippets /var/lib/vz/template/iso /srv/git /srv/airgap
@@ -428,6 +424,7 @@ def ensure_pve_base_image(
             sync
             """
         )
+        phase2 = with_dnsmasq_conf(phase2)
         r = _ssh_cmd(ssh_port, ssh_key_path, phase2, timeout=1200)
         if r.returncode != 0:
             raise RuntimeError(f"PVE base phase2 failed:\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")

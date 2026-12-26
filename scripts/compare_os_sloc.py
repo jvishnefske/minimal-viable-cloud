@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -44,96 +47,120 @@ C_STYLE_EXTS = {".tf", ".tfvars", ".hcl", ".nix", ".go", ".js", ".ts"}
 HASH_COMMENT_EXTS = {".py", ".sh", ".yaml", ".yml", ".tftpl", ".tf", ".hcl", ".nix", ".toml"}
 
 
-def count_file_sloc(path: Path) -> tuple[int, int]:
-    """Return (sloc, total_lines) for a source file, ignoring blank lines and comments."""
-    text = path.read_text(encoding="utf-8", errors="replace")
-    lines = text.splitlines()
-    suffix = path.suffix.lower()
+@dataclass(frozen=True)
+class _CommentSyntax:
+    c_style: bool  # `/* ... */` blocks and `//` line comments
+    hash_lines: bool  # `#` line comments
+    python: bool  # leading triple-quoted docstrings
 
-    use_c_block = suffix in C_STYLE_EXTS
-    use_slash_slash = suffix in C_STYLE_EXTS
-    use_hash = suffix in HASH_COMMENT_EXTS or not suffix
-    is_python = suffix == ".py"
 
-    sloc = 0
-    in_c_block = False
+@dataclass
+class _ScanState:
+    in_c_block: bool = False
     py_triple: str | None = None
 
-    for raw in lines:
-        s = raw.strip()
-        if not s:
-            continue
 
-        if in_c_block:
-            if "*/" in s:
-                after = s.split("*/", 1)[1].strip()
-                in_c_block = False
-                if (
-                    after
-                    and not (use_slash_slash and after.startswith("//"))
-                    and not (use_hash and after.startswith("#"))
-                ):
-                    sloc += 1
-            continue
+def _syntax_for(path: Path) -> _CommentSyntax:
+    suffix = path.suffix.lower()
+    return _CommentSyntax(
+        c_style=suffix in C_STYLE_EXTS,
+        hash_lines=suffix in HASH_COMMENT_EXTS or not suffix,
+        python=suffix == ".py",
+    )
 
-        if is_python and py_triple is not None:
-            if py_triple in s:
-                py_triple = None
-            continue
 
-        if is_python:
-            for quote in ('"""', "'''"):
-                if s.startswith(quote):
-                    rest = s[3:]
-                    if quote not in rest:
-                        py_triple = quote
-                    s = ""
-                    break
-            if not s:
-                continue
+def _is_line_comment(s: str, syn: _CommentSyntax) -> bool:
+    return (syn.c_style and s.startswith("//")) or (syn.hash_lines and s.startswith("#"))
 
-        if use_c_block and s.startswith("/*"):
-            if "*/" in s[2:]:
-                after = s.split("*/", 1)[1].strip()
-                if (
-                    after
-                    and not (use_slash_slash and after.startswith("//"))
-                    and not (use_hash and after.startswith("#"))
-                ):
-                    sloc += 1
-            else:
-                in_c_block = True
-            continue
 
-        if use_slash_slash and s.startswith("//"):
-            continue
-        if use_hash and s.startswith("#"):
-            continue
+def _code_after(rest: str, syn: _CommentSyntax) -> bool:
+    """True when text following a closing `*/` is code rather than blank or another comment."""
+    after = rest.split("*/", 1)[1].strip()
+    return bool(after) and not _is_line_comment(after, syn)
 
-        sloc += 1
 
+def _is_code_line(s: str, syn: _CommentSyntax, state: _ScanState) -> bool:
+    """Classify one stripped, non-blank line, updating the multi-line comment state."""
+    if state.in_c_block:
+        if "*/" not in s:
+            return False
+        state.in_c_block = False
+        return _code_after(s, syn)
+    if state.py_triple is not None:
+        if state.py_triple in s:
+            state.py_triple = None
+        return False
+    if syn.python and s.startswith(('"""', "'''")):
+        quote = s[:3]
+        if quote not in s[3:]:
+            state.py_triple = quote
+        return False
+    if syn.c_style and s.startswith("/*"):
+        body = s[2:]
+        if "*/" in body:
+            return _code_after(body, syn)
+        state.in_c_block = True
+        return False
+    return not _is_line_comment(s, syn)
+
+
+def count_text_sloc(text: str, syn: _CommentSyntax) -> tuple[int, int]:
+    """Return (sloc, total_lines) for source text using the given comment syntax."""
+    lines = text.splitlines()
+    state = _ScanState()
+    sloc = sum(1 for raw in lines if (s := raw.strip()) and _is_code_line(s, syn, state))
     return sloc, len(lines)
 
 
+def count_file_sloc(path: Path) -> tuple[int, int]:
+    """Return (sloc, total_lines) for a source file, ignoring blank lines and comments."""
+    return count_text_sloc(path.read_text(encoding="utf-8", errors="replace"), _syntax_for(path))
+
+
+def _within(base: str, candidate: str) -> bool:
+    """True when the real path candidate is base or lies below it (base must be a real path)."""
+    return os.path.commonpath([base, candidate]) == base
+
+
+def confine_root(requested: Path | str, allowed_bases: Sequence[Path | str]) -> Path:
+    """Resolve a user-supplied repository root and require it to be an existing directory
+    inside one of allowed_bases (after resolving symlinks and `..`)."""
+    real = os.path.realpath(requested)
+    for base in allowed_bases:
+        real_base = os.path.realpath(base)
+        if _within(real_base, real):
+            if not os.path.isdir(real):
+                raise ValueError(f"--root {requested} is not a directory")
+            return Path(real)
+    raise ValueError(f"--root {requested} must be inside one of: {', '.join(str(b) for b in allowed_bases)}")
+
+
+def _candidate_files(target: Path) -> list[Path]:
+    if target.is_file():
+        return [target]
+    if target.is_dir():
+        return sorted(p for p in target.rglob("*") if p.is_file())
+    return []
+
+
 def _iter_source_files(root: Path, rel_paths: Sequence[Path | str]) -> list[Path]:
+    """Source files under root for the given root-relative paths.
+
+    Ignored directories are skipped, and so is any path whose real location (after symlinks and
+    `..`) is outside root, so a mapping entry can never read files elsewhere on the host.
+    """
+    real_root = os.path.realpath(root)
     files: list[Path] = []
-    seen: set[Path] = set()
+    seen: set[str] = set()
     for rel in rel_paths:
-        target = Path(rel)
-        if not target.is_absolute():
-            target = root / target
-        if not target.exists():
-            continue
-        candidates = [target] if target.is_file() else sorted(target.rglob("*"))
-        for p in candidates:
-            if not p.is_file():
+        for p in _candidate_files(root / rel):
+            real = os.path.realpath(p)
+            if real in seen or not _within(real_root, real):
                 continue
             if any(part in IGNORED_DIR_NAMES for part in p.parts):
                 continue
-            resolved = p.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                files.append(p)
+            seen.add(real)
+            files.append(p)
     return files
 
 
@@ -198,6 +225,14 @@ def compare_os_sloc(
     return results
 
 
+def _format_delta(delta: int | None) -> str:
+    if delta is None:
+        return "N/A (not yet added)"
+    if delta > 0:
+        return f"+{delta}"
+    return "0"
+
+
 def format_sloc_table(results: Mapping[str, Mapping[str, Any]]) -> str:
     """Format compare_os_sloc() results as a readable Markdown table."""
     header = "| OS | Files | IaC SLOC | Manifests SLOC | Tests SLOC | Total SLOC | Raw Lines | Delta vs Min |"
@@ -206,7 +241,7 @@ def format_sloc_table(results: Mapping[str, Mapping[str, Any]]) -> str:
     for os_name, data in results.items():
         cat = data["by_category"]
         delta = data["delta_vs_min_sloc"]
-        delta_str = "N/A (not yet added)" if delta is None else f"+{delta}" if delta > 0 else "0"
+        delta_str = _format_delta(delta)
         rows.append(
             f"| {os_name} | {data['file_count']} | {cat['iac']} | {cat['manifests']} | "
             f"{cat['tests']} | {data['sloc']} | {data['total_lines']} | {delta_str} |"
@@ -216,11 +251,21 @@ def format_sloc_table(results: Mapping[str, Mapping[str, Any]]) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compare SLOC across Fedora CoreOS, Ubuntu Core, and NixOS.")
-    parser.add_argument("--root", type=Path, default=REPO_ROOT, help="Repository root directory")
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=REPO_ROOT,
+        help="Repository root directory (must be inside the current directory or this repository)",
+    )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     args = parser.parse_args()
 
-    results = compare_os_sloc(args.root)
+    try:
+        root = confine_root(args.root, [Path.cwd(), REPO_ROOT])
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    results = compare_os_sloc(root)
     if args.as_json:
         print(json.dumps(results, indent=2))
     else:

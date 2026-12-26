@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Compare source lines of code (SLOC) across the 3 OS targets (Fedora CoreOS, Ubuntu Core, NixOS)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+IGNORED_DIR_NAMES = {
+    ".git",
+    ".terraform",
+    ".generated",
+    "__pycache__",
+    ".pytest_cache",
+}
+
+DEFAULT_OS_PATHS: dict[str, tuple[str, ...]] = {
+    "fedora-coreos": (
+        "iac/butane",
+        "iac/terraform/modules/fedora_coreos",
+        "manifests/overlays/fedora-coreos",
+        "tests/test_iac_fedora_coreos.py",
+    ),
+    "ubuntu-core": (
+        "iac/cloud-init",
+        "iac/terraform/modules/ubuntu_core",
+        "manifests/overlays/ubuntu-core",
+        "tests/test_iac_ubuntu_core.py",
+    ),
+    "nixos": (
+        "iac/nixos",
+        "iac/terraform/modules/nixos",
+        "manifests/overlays/nixos",
+        "tests/test_iac_nixos.py",
+    ),
+}
+
+C_STYLE_EXTS = {".tf", ".tfvars", ".hcl", ".nix", ".go", ".js", ".ts"}
+HASH_COMMENT_EXTS = {".py", ".sh", ".yaml", ".yml", ".tftpl", ".tf", ".hcl", ".nix", ".toml"}
+
+
+@dataclass(frozen=True)
+class _CommentSyntax:
+    c_style: bool  # `/* ... */` blocks and `//` line comments
+    hash_lines: bool  # `#` line comments
+    python: bool  # leading triple-quoted docstrings
+
+
+@dataclass
+class _ScanState:
+    in_c_block: bool = False
+    py_triple: str | None = None
+
+
+def _syntax_for(path: Path) -> _CommentSyntax:
+    suffix = path.suffix.lower()
+    return _CommentSyntax(
+        c_style=suffix in C_STYLE_EXTS,
+        hash_lines=suffix in HASH_COMMENT_EXTS or not suffix,
+        python=suffix == ".py",
+    )
+
+
+def _is_line_comment(s: str, syn: _CommentSyntax) -> bool:
+    return (syn.c_style and s.startswith("//")) or (syn.hash_lines and s.startswith("#"))
+
+
+def _code_after(rest: str, syn: _CommentSyntax) -> bool:
+    """True when text following a closing `*/` is code rather than blank or another comment."""
+    after = rest.split("*/", 1)[1].strip()
+    return bool(after) and not _is_line_comment(after, syn)
+
+
+def _is_code_line(s: str, syn: _CommentSyntax, state: _ScanState) -> bool:
+    """Classify one stripped, non-blank line, updating the multi-line comment state."""
+    if state.in_c_block:
+        if "*/" not in s:
+            return False
+        state.in_c_block = False
+        return _code_after(s, syn)
+    if state.py_triple is not None:
+        if state.py_triple in s:
+            state.py_triple = None
+        return False
+    if syn.python and s.startswith(('"""', "'''")):
+        quote = s[:3]
+        if quote not in s[3:]:
+            state.py_triple = quote
+        return False
+    if syn.c_style and s.startswith("/*"):
+        body = s[2:]
+        if "*/" in body:
+            return _code_after(body, syn)
+        state.in_c_block = True
+        return False
+    return not _is_line_comment(s, syn)
+
+
+def count_text_sloc(text: str, syn: _CommentSyntax) -> tuple[int, int]:
+    """Return (sloc, total_lines) for source text using the given comment syntax."""
+    lines = text.splitlines()
+    state = _ScanState()
+    sloc = sum(1 for raw in lines if (s := raw.strip()) and _is_code_line(s, syn, state))
+    return sloc, len(lines)
+
+
+def count_file_sloc(path: Path) -> tuple[int, int]:
+    """Return (sloc, total_lines) for a source file, ignoring blank lines and comments."""
+  
