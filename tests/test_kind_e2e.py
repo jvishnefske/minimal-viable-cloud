@@ -166,7 +166,8 @@ def _call_interval_client_once() -> dict[str, Any]:
 def _assert_port_forward_services() -> None:
     with _port_forward("mvc", "svc/time-server", 8080) as port:
         health = requests.get(f"http://127.0.0.1:{port}/healthz", timeout=10)
-        assert health.status_code == 200 and health.text == "ok"
+        assert health.status_code == 200
+        assert health.text == "ok"
         resp = requests.post(
             f"http://127.0.0.1:{port}/time.v1.TimeService/GetTime",
             headers=CONNECT_JSON_HEADERS,
@@ -181,7 +182,8 @@ def _assert_port_forward_services() -> None:
 
     with _port_forward("mvc", "svc/time-interval-server", 8081) as port:
         health = requests.get(f"http://127.0.0.1:{port}/healthz", timeout=10)
-        assert health.status_code == 200 and health.text == "ok"
+        assert health.status_code == 200
+        assert health.text == "ok"
         resp = requests.post(
             f"http://127.0.0.1:{port}/interval.v1.TimeIntervalService/GetInterval",
             headers=CONNECT_JSON_HEADERS,
@@ -205,7 +207,8 @@ def _assert_prometheus_mtls_requests(grafana_port: int) -> None:
     resp = requests.get(url, params={"query": query}, timeout=10)
     assert resp.status_code == 200, f"Prometheus mTLS query failed: {resp.status_code} {resp.text}"
     result = resp.json().get("data", {}).get("result", [])
-    assert result and float(result[0]["value"][1]) > 0, f"Expected mutual_tls Istio requests > 0, got {result}"
+    assert result, f"Expected mutual_tls Istio requests > 0, got empty result: {resp.text}"
+    assert float(result[0]["value"][1]) > 0, f"Expected mutual_tls Istio requests > 0, got {result}"
 
 
 def test_kind_flux_istio_observability_e2e(tmp_path: Path) -> None:

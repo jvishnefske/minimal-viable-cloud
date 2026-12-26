@@ -55,7 +55,7 @@ jobs:
 
       - name: Sync Python test dependencies
         if: steps.cache-venv.outputs.cache-hit != 'true'
-        run: uv sync --frozen --extra dev --no-install-project
+        run: uv sync --frozen --no-build --extra dev --no-install-project
 
       - name: Restore CLI tools cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -72,7 +72,8 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
 
           if [ ! -x "$tools_dir/kind" ]; then
-            curl -fsSL "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64" \
+            curl --proto '=https' --tlsv1.2 -fsSL \
+              "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64" \
               -o "$tmp/kind"
             echo "${KIND_SHA256}  $tmp/kind" | sha256sum -c -
             install -m 0755 "$tmp/kind" "$tools_dir/kind"
@@ -80,7 +81,8 @@ jobs:
 
           if [ ! -x "$tools_dir/flux" ]; then
             flux_ver="${FLUX_VERSION#v}"
-            curl -fsSL "https://github.com/fluxcd/flux2/releases/download/${FLUX_VERSION}/flux_${flux_ver}_linux_amd64.tar.gz" \
+            curl --proto '=https' --tlsv1.2 -fsSL \
+              "https://github.com/fluxcd/flux2/releases/download/${FLUX_VERSION}/flux_${flux_ver}_linux_amd64.tar.gz" \
               -o "$tmp/flux.tar.gz"
             echo "${FLUX_SHA256}  $tmp/flux.tar.gz" | sha256sum -c -
             tar -xzf "$tmp/flux.tar.gz" -C "$tmp" flux
@@ -88,7 +90,8 @@ jobs:
           fi
 
           if [ ! -x "$tools_dir/istioctl" ]; then
-            curl -fsSL "https://github.com/istio/istio/releases/download/${ISTIO_VERSION}/istioctl-${ISTIO_VERSION}-linux-amd64.tar.gz" \
+            curl --proto '=https' --tlsv1.2 -fsSL \
+              "https://github.com/istio/istio/releases/download/${ISTIO_VERSION}/istioctl-${ISTIO_VERSION}-linux-amd64.tar.gz" \
               -o "$tmp/istioctl.tar.gz"
             echo "${ISTIO_SHA256}  $tmp/istioctl.tar.gz" | sha256sum -c -
             tar -xzf "$tmp/istioctl.tar.gz" -C "$tmp" istioctl
@@ -189,12 +192,16 @@ jobs:
         if: failure()
         run: |
           set +e
-          kubectl get pods -A -o wide
-          kubectl -n flux-system get ocirepository,kustomization -o yaml
-          kubectl -n mvc get events --sort-by=.lastTimestamp
-          kubectl -n mvc describe pods
-          istioctl analyze -A || true
-          istioctl proxy-status || true
+          if command -v kubectl >/dev/null 2>&1 && kind get clusters 2>/dev/null | grep -qx "$KIND_CLUSTER_NAME"; then
+            kubectl --request-timeout=15s get pods -A -o wide
+            kubectl --request-timeout=15s -n flux-system get ocirepository,kustomization -o yaml
+            kubectl --request-timeout=15s -n mvc get events --sort-by=.lastTimestamp
+            kubectl --request-timeout=15s -n mvc describe pods
+            istioctl analyze -A --timeout=20s || true
+            istioctl proxy-status || true
+          else
+            echo "Kind cluster ${KIND_CLUSTER_NAME} was not created; skipping cluster diagnostics."
+          fi
 
       - name: Delete kind cluster
         if: always()
