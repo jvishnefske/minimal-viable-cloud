@@ -1,6 +1,13 @@
 name: Mirror Third-Party Images
 
 on:
+  workflow_call:
+    inputs:
+      skip-mirror:
+        description: Skip mirroring when the caller lacks packages:write (e.g. fork PRs)
+        type: boolean
+        required: false
+        default: false
   workflow_dispatch:
   schedule:
     - cron: "23 5 * * 0"
@@ -12,26 +19,35 @@ on:
 
 permissions:
   contents: read
-  packages: write
-
-concurrency:
-  group: mirror-images
-  cancel-in-progress: false
 
 jobs:
   mirror:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: mirror-images
+      cancel-in-progress: false
     steps:
+      - name: Skip mirror on fork pull request
+        if: ${{ inputs.skip-mirror == true }}
+        run: |
+          echo "::notice::Skipping GHCR image mirror: caller lacks packages:write permission (fork pull request)."
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.skip-mirror != true }}
         with:
           persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ inputs.skip-mirror != true }}
         with:
           python-version: "3.12"
 
       - name: Ensure skopeo is installed
+        if: ${{ inputs.skip-mirror != true }}
         run: |
           set -euo pipefail
           if ! command -v skopeo >/dev/null 2>&1; then
@@ -41,6 +57,7 @@ jobs:
           skopeo --version
 
       - name: Log in to GHCR
+        if: ${{ inputs.skip-mirror != true }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -48,17 +65,16 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Mirror pinned images by digest to GHCR
+        if: ${{ inputs.skip-mirror != true }}
         run: |
           set -euo pipefail
           authfile="$HOME/.docker/config.json"
           while IFS=$'\t' read -r src_ref dst_ref; do
             expected_digest="${src_ref#*@}"
-            existing=""
-            if raw_manifest=$(skopeo inspect --authfile "$authfile" --raw "docker://${dst_ref}" 2>/dev/null); then
-              existing=$(printf '%s' "$raw_manifest" | sha256sum | awk '{print "sha256:" $1}')
-            fi
-            if [ "$existing" = "$expected_digest" ]; then
-              echo "Up to date: ${dst_ref} (${expected_digest})"
+            dst_repo="${dst_ref%:*}"
+            dst_digest_ref="${dst_repo}@${expected_digest}"
+            if skopeo inspect --authfile "$authfile" --raw "docker://${dst_digest_ref}" >/dev/null 2>&1; then
+              echo "Up to date: ${dst_digest_ref}"
               continue
             fi
             echo "Mirroring ${src_ref} -> ${dst_ref}"

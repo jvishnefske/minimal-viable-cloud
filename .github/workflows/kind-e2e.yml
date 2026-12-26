@@ -8,7 +8,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: kind-e2e-${{ github.ref }}
@@ -25,45 +24,70 @@ env:
   KIND_CLUSTER_NAME: mvc-e2e
 
 jobs:
+  mirror:
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/mirror-images.yml
+    with:
+      skip-mirror: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+
   kind-e2e:
+    needs: [mirror]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
     steps:
+      - name: Skip Kind E2E on fork pull request
+        id: fork-guard
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          echo "::notice::Skipping Kind E2E on fork pull request: GITHUB_TOKEN lacks packages:write to push mvc-time-services and Flux OCI artifacts to GHCR."
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
         with:
           persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
         with:
           go-version-file: services/go.mod
           cache-dependency-path: services/go.sum
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
         with:
           python-version: "3.12"
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
         with:
           enable-cache: true
 
       - name: Restore Python virtual environment
         id: cache-venv
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .venv
           key: kind-e2e-venv-${{ runner.os }}-${{ hashFiles('uv.lock') }}
 
       - name: Sync Python test dependencies
-        if: steps.cache-venv.outputs.cache-hit != 'true'
+        if: ${{ steps.fork-guard.outcome == 'skipped' && steps.cache-venv.outputs.cache-hit != 'true' }}
         run: uv sync --frozen --no-build --extra dev --no-install-project
 
       - name: Restore CLI tools cache
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/mvc-tools
           key: mvc-tools-${{ env.KIND_VERSION }}-${{ env.FLUX_VERSION }}-${{ env.ISTIO_VERSION }}-${{ hashFiles('ci/images.lock') }}
 
       - name: Install kind, flux, and istioctl from GitHub Releases
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
         run: |
           set -euo pipefail
           tools_dir="${RUNNER_TEMP}/mvc-tools"
@@ -104,6 +128,7 @@ jobs:
           "$tools_dir/istioctl" version --remote=false
 
       - name: Log in to GHCR
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -111,6 +136,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push mvc-time-services image to GHCR
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
         run: |
           set -euo pipefail
           python3 services/build_oci.py .cache/mvc-time-services.tar
@@ -123,11 +149,12 @@ jobs:
           docker tag "$svc_image" docker.io/library/mvc-time-services:0.1.0
 
       - name: Pull pinned mirror images from GHCR and extract kubectl
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
         run: |
           set -euo pipefail
           kind_node=$(python3 -m harness.kind_ci kind-node)
           if ! docker pull "$kind_node"; then
-            echo "::error::Missing GHCR mirror image ${kind_node}. Run .github/workflows/mirror-images.yml once to seed ghcr.io/${GHCR_OWNER}/mirror/..." >&2
+            echo "::error::Missing GHCR mirror image ${kind_node}. Check the mirror job output or GHCR package permissions for ghcr.io/${GHCR_OWNER}/mirror/..." >&2
             exit 1
           fi
 
@@ -142,13 +169,14 @@ jobs:
 
           while IFS=$'\t' read -r mirror_ref load_as; do
             if ! docker pull "$mirror_ref"; then
-              echo "::error::Missing GHCR mirror image ${mirror_ref}. Run .github/workflows/mirror-images.yml to seed ghcr.io/${GHCR_OWNER}/mirror/..." >&2
+              echo "::error::Missing GHCR mirror image ${mirror_ref}. Check the mirror job output or GHCR package permissions for ghcr.io/${GHCR_OWNER}/mirror/..." >&2
               exit 1
             fi
             docker tag "$mirror_ref" "$load_as"
           done < <(python3 -m harness.kind_ci kind-load-entries)
 
       - name: Create kind cluster and load GHCR images
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
         run: |
           set -euo pipefail
           kind_node=$(python3 -m harness.kind_ci kind-node)
@@ -159,6 +187,7 @@ jobs:
           done < <(python3 -m harness.kind_ci kind-load-entries)
 
       - name: Install Istio and Flux (ghcr.io/fluxcd/*)
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
         env:
           GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -179,6 +208,7 @@ jobs:
             --dry-run=client -o yaml | kubectl apply -f -
 
       - name: Run kind E2E pytest suite
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
         env:
           MVC_KIND_GHCR_REGISTRY: ghcr.io/${{ env.GHCR_OWNER }}
           MVC_KIND_ARTIFACT_TAG: ${{ github.sha }}
@@ -189,7 +219,7 @@ jobs:
           .venv/bin/pytest -m kind
 
       - name: Collect cluster diagnostics on failure
-        if: failure()
+        if: ${{ failure() && steps.fork-guard.outcome == 'skipped' }}
         run: |
           set +e
           if command -v kubectl >/dev/null 2>&1 && kind get clusters 2>/dev/null | grep -qx "$KIND_CLUSTER_NAME"; then
@@ -204,5 +234,5 @@ jobs:
           fi
 
       - name: Delete kind cluster
-        if: always()
+        if: ${{ always() && steps.fork-guard.outcome == 'skipped' }}
         run: kind delete cluster --name "$KIND_CLUSTER_NAME" || true
