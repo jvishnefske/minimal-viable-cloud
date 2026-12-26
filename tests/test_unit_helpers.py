@@ -89,7 +89,6 @@ def _sample_complete_trace(distro: str) -> dict:
                     {
                         "spans": [
                             {"name": "interval.v1.TimeIntervalService/GetInterval", "attributes": []},
-                            {"name": "wait-interval", "attributes": []},
                         ]
                     }
                 ],
