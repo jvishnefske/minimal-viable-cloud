@@ -20,7 +20,6 @@ from harness.config import (
     with_dnsmasq_conf,
 )
 from harness.tls import SessionPki, create_session_pki, subject_alt_names
-from scripts.compare_os_sloc import confine_root
 from scripts.prepare_airgap_bundle import find_image_refs, missing_microk8s_images
 from services.build_oci import IMAGE_REF, IMAGE_TAG, confine_output
 
@@ -178,20 +177,6 @@ def test_resolve_artifact_stays_inside_root(airgap_root: Path) -> None:
     assert resolve_artifact(root, "/airgap/k3s/k3s?x=1") == os.path.realpath(airgap_root / "k3s" / "k3s")
     for path in ("/airgap/../secret", "/airgap/escape", "/airgap/k3s", "/airgap/", "/airgap/a\x00b", "/other/k3s"):
         assert resolve_artifact(root, path) is None
-
-
-@pytest.mark.unit
-def test_confine_root_accepts_paths_inside_bases_only(tmp_path: Path) -> None:
-    inside = tmp_path / "repo"
-    inside.mkdir()
-    assert confine_root(inside, [tmp_path]) == Path(os.path.realpath(inside))
-    with pytest.raises(ValueError):
-        confine_root(tmp_path / ".." / "elsewhere", [tmp_path])
-    with pytest.raises(ValueError):
-        confine_root(tmp_path / "missing", [tmp_path])
-    (tmp_path / "link").symlink_to("/")
-    with pytest.raises(ValueError):
-        confine_root(tmp_path / "link", [tmp_path])
 
 
 @pytest.mark.unit

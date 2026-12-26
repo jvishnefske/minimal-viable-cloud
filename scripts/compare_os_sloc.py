@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -115,19 +114,6 @@ def count_text_sloc(text: str, syn: _CommentSyntax) -> tuple[int, int]:
 def count_file_sloc(path: Path) -> tuple[int, int]:
     """Return (sloc, total_lines) for a source file, ignoring blank lines and comments."""
     return count_text_sloc(path.read_text(encoding="utf-8", errors="replace"), _syntax_for(path))
-
-
-def confine_root(requested: Path | str, allowed_bases: Sequence[Path | str]) -> Path:
-    """Resolve a user-supplied repository root and require it to be an existing directory
-    inside one of allowed_bases (after resolving symlinks and `..`)."""
-    real = os.path.realpath(requested)
-    for base in allowed_bases:
-        real_base = os.path.realpath(base)
-        if os.path.commonpath([real_base, real]) == real_base:
-            if not os.path.isdir(real):
-                raise ValueError(f"--root {requested} is not a directory")
-            return Path(real)
-    raise ValueError(f"--root {requested} must be inside one of: {', '.join(str(b) for b in allowed_bases)}")
 
 
 def _candidate_files(target: Path) -> list[Path]:
@@ -244,22 +230,16 @@ def format_sloc_table(results: Mapping[str, Mapping[str, Any]]) -> str:
 
 
 def main() -> int:
+    """Print the SLOC comparison for this repository (the one containing this script).
+
+    The script takes no path argument: it only ever reads the OS-target paths of its own checkout.
+    Call compare_os_sloc(repo_root) from Python to measure another tree.
+    """
     parser = argparse.ArgumentParser(description="Compare SLOC across Fedora CoreOS, Ubuntu Core, and NixOS.")
-    parser.add_argument(
-        "--root",
-        type=Path,
-        default=REPO_ROOT,
-        help="Repository root directory (must be inside the current directory or this repository)",
-    )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     args = parser.parse_args()
 
-    try:
-        root = confine_root(args.root, [Path.cwd(), REPO_ROOT])
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    results = compare_os_sloc(root)
+    results = compare_os_sloc(REPO_ROOT)
     if args.as_json:
         print(json.dumps(results, indent=2))
     else:

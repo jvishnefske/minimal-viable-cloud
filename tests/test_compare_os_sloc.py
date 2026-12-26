@@ -71,32 +71,27 @@ def test_compare_os_sloc_across_three_os_targets(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
-def test_main_prints_table_and_json_for_confined_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_main_prints_table_and_json_for_this_repo(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    (tmp_path / "iac/nixos").mkdir(parents=True)
-    (tmp_path / "iac/nixos/configuration.nix").write_text("{ }: { }\n", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
-
-    monkeypatch.setattr(sys, "argv", ["compare_os_sloc.py", "--root", str(tmp_path)])
+    monkeypatch.setattr(sys, "argv", ["compare_os_sloc.py"])
     assert main() == 0
-    assert "| nixos | 1 |" in capsys.readouterr().out
+    table = capsys.readouterr().out
+    assert "| fedora-coreos |" in table
+    assert "| nixos | 0 |" in table
 
-    monkeypatch.setattr(sys, "argv", ["compare_os_sloc.py", "--root", str(tmp_path), "--json"])
+    monkeypatch.setattr(sys, "argv", ["compare_os_sloc.py", "--json"])
     assert main() == 0
-    assert json.loads(capsys.readouterr().out)["nixos"]["sloc"] == 1
+    data = json.loads(capsys.readouterr().out)
+    assert data["fedora-coreos"]["sloc"] > 0
+    assert data["nixos"]["delta_vs_min_sloc"] is None
 
 
 @pytest.mark.unit
-def test_main_rejects_root_outside_cwd_and_repo(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    work = tmp_path / "work"
-    work.mkdir()
-    monkeypatch.chdir(work)
+def test_main_has_no_path_argument(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "argv", ["compare_os_sloc.py", "--root", "/"])
-    assert main() == 2
-    assert "must be inside" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main()
 
 
 @pytest.mark.unit
