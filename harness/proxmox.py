@@ -7,6 +7,7 @@ import ctypes
 import logging
 import os
 import secrets
+import shutil
 import signal
 import socket
 import string
@@ -44,6 +45,12 @@ from harness.config import (
 )
 from harness.images import ensure_ssh_keypair, load_airgap_manifest, pick_free_port
 from harness.tls import SessionPki, create_session_pki
+from services.build_oci import (
+    IMAGE_REF,
+    SERVICE_IMAGE_TAR,
+    build_service_image_tar,
+    read_docker_archive_repo_tags,
+)
 
 log = logging.getLogger(__name__)
 
@@ -99,6 +106,10 @@ class ProxmoxHarness:
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
         self.bundle_manifest = load_airgap_manifest()
+        oci_images = list(self.bundle_manifest.get("oci_images", []))
+        if SERVICE_IMAGE_TAR not in oci_images:
+            oci_images.append(SERVICE_IMAGE_TAR)
+            self.bundle_manifest["oci_images"] = sorted(oci_images)
         self.ssh_key_path, self.ssh_pubkey = ensure_ssh_keypair(BUNDLE_SSH_DIR)
         self.ssh_port = pick_free_port()
         self.api_port = pick_free_port()
@@ -110,6 +121,7 @@ class ProxmoxHarness:
         self._port_forwards: list[subprocess.Popen[bytes]] = []
         self._uploaded_files: set[str] = set()
         self._pki: SessionPki | None = None
+        self._service_image_tar: Path | None = None
         atexit.register(self._atexit_cleanup)
 
     @property
@@ -146,7 +158,18 @@ class ProxmoxHarness:
         _terminate_proc(self._qemu_proc, timeout=5)
         self._qemu_proc = None
 
+    def _prepare_session_service_image(self) -> Path:
+        """Build the current checkout's service OCI tarball into session_dir and verify its tag."""
+        svc_tar = self.session_dir / SERVICE_IMAGE_TAR
+        build_service_image_tar(svc_tar, bin_dir=self.session_dir / "service-bin")
+        tags = read_docker_archive_repo_tags(svc_tar)
+        if IMAGE_REF not in tags:
+            raise RuntimeError(f"Service OCI archive {svc_tar} missing expected ref {IMAGE_REF}; found {sorted(tags)}")
+        log.info("Built session service OCI archive %s (%s)", svc_tar, IMAGE_REF)
+        return svc_tar
+
     def start(self) -> None:
+        self._service_image_tar = self._prepare_session_service_image()
         base_qcow2 = BUNDLE_VM_DIR / "pve-base.qcow2"
 
         overlay_qcow2 = self.session_dir / "pve-session.qcow2"
@@ -216,9 +239,14 @@ class ProxmoxHarness:
             except Exception:
                 _terminate_proc(self._qemu_proc, timeout=15)
         self._qemu_proc = None
-        for disk in (self.session_dir / "pve-session.qcow2", self.session_dir / "ceph-osd1.qcow2"):
+        for disk in (
+            self.session_dir / "pve-session.qcow2",
+            self.session_dir / "ceph-osd1.qcow2",
+            self.session_dir / SERVICE_IMAGE_TAR,
+        ):
             if disk.exists():
                 disk.unlink()
+        shutil.rmtree(self.session_dir / "service-bin", ignore_errors=True)
 
     def _ssh_base_args(self) -> list[str]:
         return [
@@ -537,9 +565,21 @@ class ProxmoxHarness:
     def _stage_airgap_artifacts_on_pve(self) -> None:
         """Stream k3s, snaps, OCI images, offline manifests, guest import images, and OCI registry onto Proxmox."""
         log.info("Staging airgap binary artifacts onto Proxmox internal HTTP server (/srv/airgap)...")
+        svc_tar = self._service_image_tar or self._prepare_session_service_image()
         bundle_root = BUNDLE_OCI_DIR.parent
         tar_proc = subprocess.Popen(
-            ["tar", "-cf", "-", "-C", str(bundle_root), "k3s", "snaps", "oci-images", "manifests"],
+            [
+                "tar",
+                f"--exclude=oci-images/{SERVICE_IMAGE_TAR}",
+                "-cf",
+                "-",
+                "-C",
+                str(bundle_root),
+                "k3s",
+                "snaps",
+                "oci-images",
+                "manifests",
+            ],
             stdout=subprocess.PIPE,
         )
         ssh_proc: subprocess.Popen[bytes] | None = None
@@ -569,6 +609,8 @@ class ProxmoxHarness:
         finally:
             _terminate_proc(tar_proc, timeout=5)
             _terminate_proc(ssh_proc, timeout=5)
+
+        self.pve_scp(svc_tar, f"/srv/airgap/oci-images/{SERVICE_IMAGE_TAR}")
 
         self.pve_scp(BUNDLE_BIN_DIR / "registry", "/usr/local/bin/registry", cache_key="oci-registry-bin")
         reg_setup = textwrap.dedent(
