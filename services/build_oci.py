@@ -96,6 +96,9 @@ def build_docker_archive(binaries: list[Path], out_tar: Path) -> Path:
         "config": {
             "Env": ["PATH=/usr/local/bin:/usr/bin:/bin"],
             "Entrypoint": ["/usr/local/bin/time-server"],
+            "Labels": {
+                "org.opencontainers.image.source": "https://github.com/jvishnefske/minimal-viable-cloud",
+            },
         },
         "rootfs": {
             "type": "layers",

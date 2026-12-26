@@ -43,7 +43,6 @@ spec:
     metadata:
       labels:
         app: tempo
-      annotations:
         sidecar.istio.io/inject: "false"
     spec:
       containers:

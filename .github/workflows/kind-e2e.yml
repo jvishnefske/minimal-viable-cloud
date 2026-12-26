@@ -1,0 +1,201 @@
+name: Kind E2E
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: kind-e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  KIND_VERSION: v0.33.0
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+  FLUX_VERSION: v2.10.2
+  FLUX_SHA256: bb8d4e122bbd22224ecbbd519e0ef65d74e2468410f4293ad56926d1db769544
+  ISTIO_VERSION: 1.31.3
+  ISTIO_SHA256: 382c3004ce2e9c5ed3064b092ae0da7f6bbe30c766a1be282f45725add004860
+  GHCR_OWNER: jvishnefske
+  KIND_CLUSTER_NAME: mvc-e2e
+
+jobs:
+  kind-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: services/go.mod
+          cache-dependency-path: services/go.sum
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Restore Python virtual environment
+        id: cache-venv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .venv
+          key: kind-e2e-venv-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+
+      - name: Sync Python test dependencies
+        if: steps.cache-venv.outputs.cache-hit != 'true'
+        run: uv sync --frozen --extra dev --no-install-project
+
+      - name: Restore CLI tools cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/mvc-tools
+          key: mvc-tools-${{ env.KIND_VERSION }}-${{ env.FLUX_VERSION }}-${{ env.ISTIO_VERSION }}-${{ hashFiles('ci/images.lock') }}
+
+      - name: Install kind, flux, and istioctl from GitHub Releases
+        run: |
+          set -euo pipefail
+          tools_dir="${RUNNER_TEMP}/mvc-tools"
+          mkdir -p "$tools_dir"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+
+          if [ ! -x "$tools_dir/kind" ]; then
+            curl -fsSL "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64" \
+              -o "$tmp/kind"
+            echo "${KIND_SHA256}  $tmp/kind" | sha256sum -c -
+            install -m 0755 "$tmp/kind" "$tools_dir/kind"
+          fi
+
+          if [ ! -x "$tools_dir/flux" ]; then
+            flux_ver="${FLUX_VERSION#v}"
+            curl -fsSL "https://github.com/fluxcd/flux2/releases/download/${FLUX_VERSION}/flux_${flux_ver}_linux_amd64.tar.gz" \
+              -o "$tmp/flux.tar.gz"
+            echo "${FLUX_SHA256}  $tmp/flux.tar.gz" | sha256sum -c -
+            tar -xzf "$tmp/flux.tar.gz" -C "$tmp" flux
+            install -m 0755 "$tmp/flux" "$tools_dir/flux"
+          fi
+
+          if [ ! -x "$tools_dir/istioctl" ]; then
+            curl -fsSL "https://github.com/istio/istio/releases/download/${ISTIO_VERSION}/istioctl-${ISTIO_VERSION}-linux-amd64.tar.gz" \
+              -o "$tmp/istioctl.tar.gz"
+            echo "${ISTIO_SHA256}  $tmp/istioctl.tar.gz" | sha256sum -c -
+            tar -xzf "$tmp/istioctl.tar.gz" -C "$tmp" istioctl
+            install -m 0755 "$tmp/istioctl" "$tools_dir/istioctl"
+          fi
+
+          echo "$tools_dir" >> "$GITHUB_PATH"
+          "$tools_dir/kind" version
+          "$tools_dir/flux" --version
+          "$tools_dir/istioctl" version --remote=false
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push mvc-time-services image to GHCR
+        run: |
+          set -euo pipefail
+          python3 services/build_oci.py .cache/mvc-time-services.tar
+          docker load -i .cache/mvc-time-services.tar
+          svc_image="ghcr.io/${GHCR_OWNER}/mvc-time-services:${GITHUB_SHA}"
+          docker tag docker.io/library/mvc-time-services:0.1.0 "$svc_image"
+          docker push "$svc_image"
+          docker rmi docker.io/library/mvc-time-services:0.1.0 "$svc_image"
+          docker pull "$svc_image"
+          docker tag "$svc_image" docker.io/library/mvc-time-services:0.1.0
+
+      - name: Pull pinned mirror images from GHCR and extract kubectl
+        run: |
+          set -euo pipefail
+          kind_node=$(python3 -m harness.kind_ci kind-node)
+          if ! docker pull "$kind_node"; then
+            echo "::error::Missing GHCR mirror image ${kind_node}. Run .github/workflows/mirror-images.yml once to seed ghcr.io/${GHCR_OWNER}/mirror/..." >&2
+            exit 1
+          fi
+
+          tools_dir="${RUNNER_TEMP}/mvc-tools"
+          if [ ! -x "$tools_dir/kubectl" ]; then
+            cid=$(docker create "$kind_node")
+            trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+            docker cp "${cid}:/usr/bin/kubectl" "$tools_dir/kubectl"
+            chmod 0755 "$tools_dir/kubectl"
+          fi
+          "$tools_dir/kubectl" version --client
+
+          while IFS=$'\t' read -r mirror_ref load_as; do
+            if ! docker pull "$mirror_ref"; then
+              echo "::error::Missing GHCR mirror image ${mirror_ref}. Run .github/workflows/mirror-images.yml to seed ghcr.io/${GHCR_OWNER}/mirror/..." >&2
+              exit 1
+            fi
+            docker tag "$mirror_ref" "$load_as"
+          done < <(python3 -m harness.kind_ci kind-load-entries)
+
+      - name: Create kind cluster and load GHCR images
+        run: |
+          set -euo pipefail
+          kind_node=$(python3 -m harness.kind_ci kind-node)
+          kind create cluster --name "$KIND_CLUSTER_NAME" --image "$kind_node" --wait 120s
+          kind load docker-image --name "$KIND_CLUSTER_NAME" docker.io/library/mvc-time-services:0.1.0
+          while IFS=$'\t' read -r _ load_as; do
+            kind load docker-image --name "$KIND_CLUSTER_NAME" "$load_as"
+          done < <(python3 -m harness.kind_ci kind-load-entries)
+
+      - name: Install Istio and Flux (ghcr.io/fluxcd/*)
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          istioctl install -y -f manifests/istio-operator.yaml
+          kubectl -n istio-system rollout status deployment/istiod --timeout=180s
+
+          flux install \
+            --components=source-controller,kustomize-controller \
+            --network-policy=false \
+            --timeout=3m
+
+          kubectl -n flux-system create secret docker-registry ghcr-auth \
+            --docker-server=ghcr.io \
+            --docker-username="$GHCR_USER" \
+            --docker-password="$GHCR_TOKEN" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Run kind E2E pytest suite
+        env:
+          MVC_KIND_GHCR_REGISTRY: ghcr.io/${{ env.GHCR_OWNER }}
+          MVC_KIND_ARTIFACT_TAG: ${{ github.sha }}
+          MVC_KIND_GIT_REV: ${{ github.ref_name }}@sha1:${{ github.sha }}
+          MVC_KIND_FLUX_SECRET: ghcr-auth
+        run: |
+          set -euo pipefail
+          .venv/bin/pytest -m kind
+
+      - name: Collect cluster diagnostics on failure
+        if: failure()
+        run: |
+          set +e
+          kubectl get pods -A -o wide
+          kubectl -n flux-system get ocirepository,kustomization -o yaml
+          kubectl -n mvc get events --sort-by=.lastTimestamp
+          kubectl -n mvc describe pods
+          istioctl analyze -A || true
+          istioctl proxy-status || true
+
+      - name: Delete kind cluster
+        if: always()
+        run: kind delete cluster --name "$KIND_CLUSTER_NAME" || true
