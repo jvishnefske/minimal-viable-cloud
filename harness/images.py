@@ -295,7 +295,7 @@ def ensure_nixos_image(out_dir: Path | None = None, *, rebuild: bool = False) ->
         raise FileNotFoundError(f"Expected *.raw.zst inside {out_dir_nix}")
     tmp = dest.with_suffix(".zst.part")
     shutil.copy2(zst_files[0], tmp)
-    os.chmod(tmp, 0o644)
+    os.chmod(tmp, 0o600)
     tmp.rename(dest)
     if legacy_qcow2.exists():
         legacy_qcow2.unlink()

@@ -144,10 +144,10 @@ def prepare_k3s_airgap() -> dict[str, str]:
     base_url = f"https://github.com/k3s-io/k3s/releases/download/{tag_enc}"
 
     download_file(f"{base_url}/k3s", k3s_bin)
-    os.chmod(k3s_bin, 0o755)
+    os.chmod(k3s_bin, 0o700)
     download_file(f"{base_url}/k3s-airgap-images-amd64.tar.zst", k3s_images)
     download_file(K3S_INSTALL_SCRIPT_URL, k3s_script)
-    os.chmod(k3s_script, 0o755)
+    os.chmod(k3s_script, 0o700)
     ver_file.write_text(tag + "\n", encoding="utf-8")
     log.info("Prepared k3s %s airgap artifacts in %s", tag, BUNDLE_K3S_DIR)
     return {"version": tag}
@@ -384,7 +384,7 @@ def prepare_oci_registry_binary() -> Path:
                             f = tf.extractfile(mem)
                             assert f is not None
                             reg_bin.write_bytes(f.read())
-                            os.chmod(reg_bin, 0o755)
+                            os.chmod(reg_bin, 0o700)
                             log.info("Extracted static OCI registry binary -> %s", reg_bin)
                             return reg_bin
             except tarfile.TarError:
