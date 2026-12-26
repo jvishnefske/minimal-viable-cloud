@@ -14,3 +14,4 @@ variable "airgap_http_base" { type = string }
 variable "oci_images" { type = list(string) }
 variable "snap_install_order" { type = list(string) }
 variable "work_dir" { type = string }
+variable "dns_server" { type = string }

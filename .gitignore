@@ -333,3 +333,5 @@ proxmox_password.txt
 iac/terraform/.generated/
 .terraform/
 .terraform.lock.hcl
+.fuzz-corpus/
+fuzz/artifacts/

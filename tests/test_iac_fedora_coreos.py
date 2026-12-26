@@ -18,4 +18,5 @@ def test_iac_fedora_coreos_istio_gitless_flux(
 ) -> None:
     trace_id, screenshot = run_iac_e2e_test(proxmox_harness, GUEST_FEDORA, tmp_path)
     assert trace_id
-    assert screenshot.exists() and screenshot.name == f"grafana-{GUEST_FEDORA['distro']}.png"
+    assert screenshot.exists()
+    assert screenshot.name == f"grafana-{GUEST_FEDORA['distro']}.png"

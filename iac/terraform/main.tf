@@ -25,6 +25,7 @@ module "fedora_coreos" {
   ssh_private_key_path = var.ssh_private_key_path
   ssh_public_key       = local.ssh_public_key
   airgap_http_base     = var.airgap_http_base
+  airgap_ca_pem        = var.airgap_ca_pem
   enable_istio         = var.enable_istio
   oci_images           = var.oci_images
 }
@@ -49,6 +50,7 @@ module "ubuntu_core" {
   oci_images           = var.oci_images
   snap_install_order   = var.snap_install_order
   work_dir             = var.work_dir
+  dns_server           = var.airgap_dns_server
 }
 
 locals {

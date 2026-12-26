@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any
 
 import requests
-import urllib3
 
 from harness.config import (
     AIRGAP_RESTRICT_NET,
@@ -27,65 +26,30 @@ from harness.config import (
     BUNDLE_VM_DIR,
     CEPH_POOL_NAME,
     CEPH_STORAGE_ID,
+    DNSMASQ_CONF_MARKER,
     OUTPUT_DIR,
     PVE_BRIDGE,
     PVE_BRIDGE_IP,
     PVE_CPUS,
+    PVE_FQDN,
     PVE_GIT_PORT,
     PVE_HOSTNAME,
     PVE_OCI_REGISTRY_PORT,
     PVE_PASSWORD_FILE,
+    PVE_PREFIX_LEN,
     PVE_RAM_MB,
     PVE_SUBNET,
+    with_dnsmasq_conf,
 )
 from harness.images import ensure_ssh_keypair, load_airgap_manifest, pick_free_port
+from harness.tls import SessionPki, create_session_pki
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 log = logging.getLogger(__name__)
 
-# Serves airgapped static artifacts (/airgap/* -> /srv/airgap/*) to nested VMs on vmbr0.
-AIRGAP_HTTP_SERVER_SCRIPT = textwrap.dedent(
-    """\
-    #!/usr/bin/env python3
-    import http.server
-    import os
-    import shutil
-    import socketserver
-    import urllib.parse
-
-    AIRGAP_ROOT = "/srv/airgap"
-
-    class AirgapHandler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            parsed = urllib.parse.urlsplit(self.path)
-            if not parsed.path.startswith("/airgap/"):
-                self.send_error(404, "Not found")
-                return
-            rel_path = parsed.path[len("/airgap/"):]
-            norm = os.path.normpath("/" + rel_path).lstrip("/")
-            full_path = os.path.join(AIRGAP_ROOT, norm)
-            if not os.path.isfile(full_path):
-                self.send_error(404, "Airgap artifact not found")
-                return
-            size = os.path.getsize(full_path)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(size))
-            self.end_headers()
-            with open(full_path, "rb") as f:
-                shutil.copyfileobj(f, self.wfile, length=1024 * 1024)
-
-        def log_message(self, fmt, *args):
-            pass
-
-    class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
-        allow_reuse_address = True
-
-    if __name__ == "__main__":
-        with ThreadedTCPServer(("0.0.0.0", int(os.environ.get("AIRGAP_PORT", "8090"))), AirgapHandler) as srv:
-            srv.serve_forever()
-    """
-)
+# Real-path stdlib HTTPS server copied to the Proxmox node; serves /airgap/* -> /srv/airgap/* to nested VMs.
+AIRGAP_SERVER_SOURCE = Path(__file__).resolve().parent / "airgap_http_server.py"
+PVE_ROOT_SSH = "root@127.0.0.1"
+PVE_TLS_DIR = "/etc/mvc-airgap"
 
 
 def _generate_random_password(length: int = 24) -> str:
@@ -144,6 +108,7 @@ class ProxmoxHarness:
         self._qemu_proc: subprocess.Popen[bytes] | None = None
         self._port_forwards: list[subprocess.Popen[bytes]] = []
         self._uploaded_files: set[str] = set()
+        self._pki: SessionPki | None = None
         atexit.register(self._atexit_cleanup)
 
     @property
@@ -152,14 +117,29 @@ class ProxmoxHarness:
 
     @property
     def airgap_http_base(self) -> str:
-        return f"http://{PVE_BRIDGE_IP}:{PVE_GIT_PORT}/airgap"
+        return f"https://{PVE_BRIDGE_IP}:{PVE_GIT_PORT}/airgap"
+
+    @property
+    def ca_cert_path(self) -> Path:
+        """Session CA that signed the airgap server and Proxmox API certificates."""
+        return self.pki.ca_cert
+
+    @property
+    def airgap_ca_pem(self) -> str:
+        return self.pki.ca_pem()
 
     @property
     def oci_registry_addr(self) -> str:
         return f"{PVE_BRIDGE_IP}:{PVE_OCI_REGISTRY_PORT}"
 
+    @property
+    def pki(self) -> SessionPki:
+        if self._pki is None:
+            raise RuntimeError("Session TLS material is created by start(); call it first")
+        return self._pki
+
     def _atexit_cleanup(self) -> None:
-        for pf in list(self._port_forwards):
+        for pf in self._port_forwards:
             _terminate_proc(pf, timeout=3)
         self._port_forwards.clear()
         _terminate_proc(self._qemu_proc, timeout=5)
@@ -216,13 +196,14 @@ class ProxmoxHarness:
 
         self._wait_pve_ssh(timeout_s=240)
         self._wait_pve_services(timeout_s=180)
+        self._configure_tls()
         self._configure_random_password_and_auth()
         self._configure_networking_and_http_server()
         self._stage_airgap_artifacts_on_pve()
         self._configure_ceph()
 
     def stop(self) -> None:
-        for pf in list(self._port_forwards):
+        for pf in self._port_forwards:
             _terminate_proc(pf, timeout=5)
         self._port_forwards.clear()
 
@@ -260,7 +241,7 @@ class ProxmoxHarness:
 
     def pve_ssh(self, cmd: str, *, check: bool = True, timeout: int = 300) -> subprocess.CompletedProcess[str]:
         res = subprocess.run(
-            ["ssh", *self._ssh_base_args(), "-p", str(self.ssh_port), "root@127.0.0.1", cmd],
+            ["ssh", *self._ssh_base_args(), "-p", str(self.ssh_port), PVE_ROOT_SSH, cmd],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -282,7 +263,7 @@ class ProxmoxHarness:
                 "-P",
                 str(self.ssh_port),
                 str(local_path),
-                f"root@127.0.0.1:{remote_path}",
+                f"{PVE_ROOT_SSH}:{remote_path}",
             ],
             check=True,
         )
@@ -293,7 +274,7 @@ class ProxmoxHarness:
         return (
             f"ssh -F /dev/null -i {self.ssh_key_path} -p {self.ssh_port} "
             f"-o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "
-            f"-W %h:%p root@127.0.0.1"
+            f"-W %h:%p {PVE_ROOT_SSH}"
         )
 
     def guest_ssh(
@@ -338,7 +319,7 @@ class ProxmoxHarness:
                 "ExitOnForwardFailure=yes",
                 "-L",
                 f"127.0.0.1:{local_port}:{target_host}:{target_port}",
-                "root@127.0.0.1",
+                PVE_ROOT_SSH,
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -398,6 +379,38 @@ class ProxmoxHarness:
             time.sleep(3)
         raise TimeoutError("Timed out waiting for Proxmox VE services to become active")
 
+    def _configure_tls(self) -> None:
+        """Issue session certificates and install them for pveproxy and the airgap artifact server."""
+        self._pki = create_session_pki(
+            self.session_dir / "tls",
+            airgap_ip=PVE_BRIDGE_IP,
+            pve_hostname=PVE_HOSTNAME,
+            pve_fqdn=PVE_FQDN,
+        )
+        pki = self._pki
+        self.pve_ssh(f"install -d -m 0700 {PVE_TLS_DIR}", timeout=30)
+        uploads = {
+            pki.ca_cert: f"{PVE_TLS_DIR}/ca.pem",
+            pki.airgap_server.cert: f"{PVE_TLS_DIR}/airgap-server.pem",
+            pki.airgap_server.key: f"{PVE_TLS_DIR}/airgap-server.key",
+            pki.pve_api.cert: f"{PVE_TLS_DIR}/pve-api.pem",
+            pki.pve_api.key: f"{PVE_TLS_DIR}/pve-api.key",
+        }
+        for local, remote in uploads.items():
+            self.pve_scp(local, remote)
+        # pveproxy serves /etc/pve/local/pveproxy-ssl.{pem,key} in preference to its self-signed default.
+        install_api_cert = textwrap.dedent(
+            f"""\
+            set -euxo pipefail
+            chmod 0600 {PVE_TLS_DIR}/*.key
+            cat {PVE_TLS_DIR}/pve-api.pem {PVE_TLS_DIR}/ca.pem > /etc/pve/local/pveproxy-ssl.pem
+            cp {PVE_TLS_DIR}/pve-api.key /etc/pve/local/pveproxy-ssl.key
+            systemctl restart pveproxy
+            """
+        )
+        self.pve_ssh(install_api_cert, timeout=60)
+        log.info("Installed session CA-signed certificates for pveproxy and the airgap artifact server")
+
     def _configure_random_password_and_auth(self) -> None:
         self.password = _generate_random_password(24)
         _write_secret_file(self.password_file, self.password)
@@ -407,7 +420,7 @@ class ProxmoxHarness:
         assert saved_password == self.password and len(saved_password) >= 20
 
         subprocess.run(
-            ["ssh", *self._ssh_base_args(), "-p", str(self.ssh_port), "root@127.0.0.1", "chpasswd"],
+            ["ssh", *self._ssh_base_args(), "-p", str(self.ssh_port), PVE_ROOT_SSH, "chpasswd"],
             input=f"root:{saved_password}\n",
             capture_output=True,
             text=True,
@@ -422,7 +435,7 @@ class ProxmoxHarness:
                 resp = requests.post(
                     f"{self.api_base}/access/ticket",
                     data={"username": "root@pam", "password": saved_password},
-                    verify=False,
+                    verify=str(self.ca_cert_path),
                     timeout=10,
                 )
                 resp.raise_for_status()
@@ -443,7 +456,7 @@ class ProxmoxHarness:
         resp = requests.get(
             f"{self.api_base}{path}",
             cookies={"PVEAuthCookie": self.api_ticket},
-            verify=False,
+            verify=str(self.ca_cert_path),
             timeout=15,
         )
         resp.raise_for_status()
@@ -451,9 +464,7 @@ class ProxmoxHarness:
 
     def _configure_networking_and_http_server(self) -> None:
         log.info("Configuring vmbr0 DHCP (dnsmasq) and local Airgap HTTP server on Proxmox...")
-        http_script_local = self.session_dir / "mvc-airgap-http.py"
-        http_script_local.write_text(AIRGAP_HTTP_SERVER_SCRIPT, encoding="utf-8")
-        self.pve_scp(http_script_local, "/usr/local/bin/mvc-airgap-http.py")
+        self.pve_scp(AIRGAP_SERVER_SOURCE, "/usr/local/bin/mvc-airgap-http.py")
 
         nat_block = ""
         if not AIRGAP_RESTRICT_NET:
@@ -477,19 +488,12 @@ class ProxmoxHarness:
             sysctl -w net.ipv4.ip_forward=1
 
             ip link show {PVE_BRIDGE} >/dev/null 2>&1 || ip link add name {PVE_BRIDGE} type bridge
-            ip addr show dev {PVE_BRIDGE} | grep -q '{PVE_BRIDGE_IP}/24' || ip addr add {PVE_BRIDGE_IP}/24 dev {PVE_BRIDGE}
+            ip addr show dev {PVE_BRIDGE} | grep -q '{PVE_BRIDGE_IP}/{PVE_PREFIX_LEN}' || ip addr add {PVE_BRIDGE_IP}/{PVE_PREFIX_LEN} dev {PVE_BRIDGE}
             ip link set {PVE_BRIDGE} up
 
             # Ensure dnsmasq only hands out internal bridge DNS (never external 1.1.1.1)
             cat > /etc/dnsmasq.d/mvc-vmbr0.conf <<'DNSMASQ'
-            port=0
-            interface={PVE_BRIDGE}
-            bind-interfaces
-            dhcp-range=10.20.0.50,10.20.0.150,12h
-            dhcp-option=option:router,{PVE_BRIDGE_IP}
-            dhcp-option=option:dns-server,{PVE_BRIDGE_IP}
-            dhcp-host=52:54:00:12:34:10,10.20.0.10,fcos-node
-            dhcp-host=52:54:00:12:34:20,10.20.0.20,ucore-node
+            {DNSMASQ_CONF_MARKER}
             DNSMASQ
             systemctl restart dnsmasq
 
@@ -499,12 +503,15 @@ class ProxmoxHarness:
             mkdir -p /srv/airgap/k3s /srv/airgap/snaps /srv/airgap/oci-images /srv/airgap/manifests
             cat > /etc/systemd/system/mvc-airgap-http.service <<'UNIT'
             [Unit]
-            Description=MVC Airgap HTTP Artifact Server
+            Description=MVC Airgap HTTPS Artifact Server
             After=network.target
 
             [Service]
             Type=simple
             Environment=AIRGAP_PORT={PVE_GIT_PORT}
+            Environment=AIRGAP_ROOT=/srv/airgap
+            Environment=AIRGAP_TLS_CERT={PVE_TLS_DIR}/airgap-server.pem
+            Environment=AIRGAP_TLS_KEY={PVE_TLS_DIR}/airgap-server.key
             ExecStart=/usr/bin/python3 /usr/local/bin/mvc-airgap-http.py
             Restart=always
 
@@ -515,13 +522,16 @@ class ProxmoxHarness:
             systemctl restart mvc-airgap-http.service
             sleep 1
             ss -tln | grep -q ':{PVE_GIT_PORT}'
+            # The artifact server must present the session certificate for the bridge address.
+            test "$(curl -sS --cacert {PVE_TLS_DIR}/ca.pem -o /dev/null -w '%{{http_code}}' \
+              https://{PVE_BRIDGE_IP}:{PVE_GIT_PORT}/airgap/)" = 404
 
             # Enable Proxmox 'import' content on 'local' storage for Terraform disk import_from
             mkdir -p /var/lib/vz/import
             pvesm set local --content images,iso,vztmpl,snippets,backup,rootdir,import
             """
         )
-        self.pve_ssh(setup_net, timeout=120)
+        self.pve_ssh(with_dnsmasq_conf(setup_net), timeout=120)
 
     def _stage_airgap_artifacts_on_pve(self) -> None:
         """Stream k3s, snaps, OCI images, offline manifests, guest import images, and OCI registry onto Proxmox."""
@@ -539,7 +549,7 @@ class ProxmoxHarness:
                     *self._ssh_base_args(),
                     "-p",
                     str(self.ssh_port),
-                    "root@127.0.0.1",
+                    PVE_ROOT_SSH,
                     "tar -xf - -C /srv/airgap",
                 ],
                 stdin=tar_proc.stdout,

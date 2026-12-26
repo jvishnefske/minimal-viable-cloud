@@ -58,6 +58,12 @@ from harness.images import (  # noqa: E402
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("prepare_airgap")
 
+# Bundle files are only ever read by this user (they are streamed to the Proxmox node over SSH),
+# so executables are owner-only.
+OWNER_EXEC = 0o700
+PVE_BASE_IMAGE = "pve-base.qcow2"
+REGISTRY_BIN_REL = "bin/registry"
+
 SNAP_HEADERS = {"Snap-Device-Series": "16"}
 ASSERT_HEADERS = {"Snap-Device-Series": "16", "Accept": "application/x.ubuntu.assertion"}
 
@@ -142,10 +148,10 @@ def prepare_k3s_airgap() -> dict[str, str]:
     base_url = f"https://github.com/k3s-io/k3s/releases/download/{tag_enc}"
 
     download_file(f"{base_url}/k3s", k3s_bin)
-    os.chmod(k3s_bin, 0o755)
+    os.chmod(k3s_bin, OWNER_EXEC)
     download_file(f"{base_url}/k3s-airgap-images-amd64.tar.zst", k3s_images)
     download_file(K3S_INSTALL_SCRIPT_URL, k3s_script)
-    os.chmod(k3s_script, 0o755)
+    os.chmod(k3s_script, OWNER_EXEC)
     ver_file.write_text(tag + "\n", encoding="utf-8")
     log.info("Prepared k3s %s airgap artifacts in %s", tag, BUNDLE_K3S_DIR)
     return {"version": tag}
@@ -237,6 +243,26 @@ def download_snap_with_assertions(snap_name: str, channel: str, out_dir: Path) -
     return snap_path, assert_path, meta
 
 
+_IMAGE_REF_PATTERNS = (
+    re.compile(r'image:\s*["\']?([a-zA-Z0-9._/-]+:[a-zA-Z0-9._-]+)["\']?'),
+    re.compile(r'sandbox_image\s*=\s*["\']([a-zA-Z0-9._/-]+:[a-zA-Z0-9._-]+)["\']'),
+)
+MICROK8S_REQUIRED_IMAGES = ("pause", "coredns", "calico")
+
+
+def find_image_refs(text: str) -> set[str]:
+    """Container image references (`image: x:tag`, `sandbox_image = "x:tag"`) in a manifest or TOML text.
+
+    Templated references (containing `$` or `{`) are skipped because they cannot be pulled as written.
+    """
+    return {m for pat in _IMAGE_REF_PATTERNS for m in pat.findall(text) if "$" not in m and "{" not in m}
+
+
+def missing_microk8s_images(images: list[str]) -> list[str]:
+    """Required MicroK8s image names that none of the discovered references mention."""
+    return [tok for tok in MICROK8S_REQUIRED_IMAGES if not any(tok in img.lower() for img in images)]
+
+
 def inspect_microk8s_snap(snap_path: Path) -> tuple[str | None, list[str]]:
     """Inspect microk8s.snap with unsquashfs to find its base snap and all container images it requires."""
     with tempfile.TemporaryDirectory(prefix="mk8s_inspect_") as td:
@@ -270,27 +296,16 @@ def inspect_microk8s_snap(snap_path: Path) -> tuple[str | None, list[str]]:
         )
 
         images: set[str] = set()
-        img_patterns = [
-            re.compile(r'image:\s*["\']?([a-zA-Z0-9._/-]+:[a-zA-Z0-9._-]+)["\']?'),
-            re.compile(r'sandbox_image\s*=\s*["\']([a-zA-Z0-9._/-]+:[a-zA-Z0-9._-]+)["\']'),
-        ]
         for p in (td_path / "sq").rglob("*"):
-            if not p.is_file():
-                continue
-            txt = p.read_text(encoding="utf-8", errors="ignore")
-            for pat in img_patterns:
-                for m in pat.findall(txt):
-                    if "$" in m or "{" in m:
-                        continue
-                    images.add(m)
+            if p.is_file():
+                images |= find_image_refs(p.read_text(encoding="utf-8", errors="ignore"))
 
         sorted_images = sorted(images)
-        for required_tok in ("pause", "coredns", "calico"):
-            if not any(required_tok in img.lower() for img in sorted_images):
-                raise RuntimeError(
-                    f"MicroK8s snap {snap_path} missing expected '{required_tok}' image reference; "
-                    f"discovered={sorted_images}"
-                )
+        missing = missing_microk8s_images(sorted_images)
+        if missing:
+            raise RuntimeError(
+                f"MicroK8s snap {snap_path} missing expected {missing} image reference(s); discovered={sorted_images}"
+            )
         log.info("Discovered MicroK8s required container images: %s", sorted_images)
         return base_snap, sorted_images
 
@@ -378,16 +393,16 @@ def prepare_oci_registry_binary() -> Path:
             try:
                 with tarfile.open(p) as tf:
                     for mem in tf.getmembers():
-                        if mem.name.endswith("bin/registry"):
+                        if mem.name.endswith(REGISTRY_BIN_REL):
                             f = tf.extractfile(mem)
                             assert f is not None
                             reg_bin.write_bytes(f.read())
-                            os.chmod(reg_bin, 0o755)
+                            os.chmod(reg_bin, OWNER_EXEC)
                             log.info("Extracted static OCI registry binary -> %s", reg_bin)
                             return reg_bin
             except tarfile.TarError:
                 continue
-    raise RuntimeError(f"Could not find bin/registry inside {OCI_REGISTRY_IMAGE}")
+    raise RuntimeError(f"Could not find {REGISTRY_BIN_REL} inside {OCI_REGISTRY_IMAGE}")
 
 
 def prepare_terraform_providers() -> Path:
@@ -432,9 +447,9 @@ def main() -> int:
     ssh_priv, ssh_pub = ensure_ssh_keypair(BUNDLE_SSH_DIR)
 
     # 2. Reuse already-baked PVE base image from legacy .cache/ if present, otherwise bake it
-    legacy_pve = CACHE_DIR / "pve-base.qcow2"
+    legacy_pve = CACHE_DIR / PVE_BASE_IMAGE
     legacy_ready = CACHE_DIR / "pve-base.v1.ready"
-    bundle_pve = BUNDLE_VM_DIR / "pve-base.qcow2"
+    bundle_pve = BUNDLE_VM_DIR / PVE_BASE_IMAGE
     bundle_pve_ready = BUNDLE_VM_DIR / "pve-base.v1.ready"
     if not skip_pve and not (bundle_pve.exists() and bundle_pve_ready.exists()):
         if legacy_pve.exists() and legacy_ready.exists():
@@ -489,7 +504,7 @@ def main() -> int:
         "k3s/k3s": _sha256_file(BUNDLE_K3S_DIR / "k3s"),
         "k3s/k3s-install.sh": _sha256_file(BUNDLE_K3S_DIR / "k3s-install.sh"),
         "k3s/k3s-airgap-images-amd64.tar.zst": _sha256_file(BUNDLE_K3S_DIR / "k3s-airgap-images-amd64.tar.zst"),
-        "bin/registry": _sha256_file(reg_bin),
+        REGISTRY_BIN_REL: _sha256_file(reg_bin),
         "manifests/flux-install.yaml": _sha256_file(BUNDLE_MANIFESTS_DIR / "flux-install.yaml"),
         "manifests/istio-install.yaml": _sha256_file(BUNDLE_MANIFESTS_DIR / "istio-install.yaml"),
     }
@@ -504,11 +519,11 @@ def main() -> int:
         "oci_images": sorted(set(oci_files)),
         "remote_image_refs": all_remote_images,
         "vm_images": [
-            "pve-base.qcow2",
+            PVE_BASE_IMAGE,
             "fedora-coreos-qemu.qcow2",
             "ubuntu-core-26-amd64.qcow2",
         ],
-        "registry_bin": "bin/registry",
+        "registry_bin": REGISTRY_BIN_REL,
         "terraform_plugins_dir": "terraform-plugins",
         "sha256": checksums,
     }
