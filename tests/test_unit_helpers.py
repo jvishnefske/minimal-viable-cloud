@@ -141,7 +141,8 @@ def test_build_tf_vars(tmp_path: Path) -> None:
         api_base="https://127.0.0.1:8006/api2/json",
         password_file=pw,
         pve_ssh_port=2222,
-        airgap_http_base="http://10.20.0.1:8090/airgap",
+        airgap_http_base="https://10.20.0.1:8090/airgap",
+        airgap_ca_pem="-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
         oci_images=["a.tar", "b.tar"],
         snap_install_order=["core22", "microk8s"],
         guest_cfg=GUEST_FEDORA,
@@ -151,6 +152,8 @@ def test_build_tf_vars(tmp_path: Path) -> None:
     assert payload["enable_istio"] is True
     assert payload["work_dir"] == str(tmp_path)
     assert payload["vm_id"] == 201
+    assert payload["airgap_ca_pem"].startswith("-----BEGIN CERTIFICATE-----")
+    assert payload["airgap_dns_server"] == "10.20.0.1"
 
 
 @pytest.mark.unit

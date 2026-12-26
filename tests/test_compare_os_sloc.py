@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import sys
 from pathlib import Path
 
 import pytest
 
-from scripts.compare_os_sloc import compare_os_sloc, count_file_sloc, format_sloc_table
+from scripts.compare_os_sloc import compare_os_sloc, count_file_sloc, format_sloc_table, main
 
 
 @pytest.mark.unit
@@ -66,3 +68,46 @@ def test_compare_os_sloc_across_three_os_targets(tmp_path: Path) -> None:
     assert "| fedora-coreos |" in table
     assert "| ubuntu-core |" in table
     assert "| nixos |" in table
+
+
+@pytest.mark.unit
+def test_main_prints_table_and_json_for_this_repo(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["compare_os_sloc.py"])
+    assert main() == 0
+    table = capsys.readouterr().out
+    assert "| fedora-coreos |" in table
+    assert "| nixos |" in table
+
+    monkeypatch.setattr(sys, "argv", ["compare_os_sloc.py", "--json"])
+    assert main() == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["fedora-coreos"]["sloc"] > 0
+    assert data["nixos"]["sloc"] > 0
+
+
+@pytest.mark.unit
+def test_main_has_no_path_argument(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["compare_os_sloc.py", "--root", "/"])
+    with pytest.raises(SystemExit):
+        main()
+
+
+@pytest.mark.unit
+def test_symlinked_source_outside_root_is_not_counted(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.tf"
+    outside.write_text("a = 1\n", encoding="utf-8")
+    root = tmp_path / "repo"
+    (root / "iac/nixos").mkdir(parents=True)
+    (root / "iac/nixos/inside.nix").write_text("{ }\n", encoding="utf-8")
+    (root / "iac/nixos/escape.tf").symlink_to(outside)
+    res = compare_os_sloc(root, {"nixos": ("iac/nixos", "../outside.tf")})
+    assert res["nixos"]["files"] == {"iac/nixos/inside.nix": 1}
+
+
+@pytest.mark.unit
+def test_block_comment_edge_cases(tmp_path: Path) -> None:
+    go = tmp_path / "main.go"
+    go.write_text("/* a */ x := 1\n/*/ still comment */\n/* open\n*/ // tail\n/* c */ y\n", encoding="utf-8")
+    assert count_file_sloc(go) == (2, 4 + 1)

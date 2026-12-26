@@ -40,6 +40,8 @@
         packages = with pkgs; [
           pythonEnv
           ruff
+          uv
+          openssl
           qemu
           go
           protobuf

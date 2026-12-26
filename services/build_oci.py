@@ -15,7 +15,8 @@ import tarfile
 from pathlib import Path
 
 IMAGE_REPO = "docker.io/library/mvc-time-services"
-IMAGE_TAG = "latest"
+# Keep in step with manifests/base/*.yaml; tests/test_unit_helpers.py checks they match.
+IMAGE_TAG = "0.1.0"
 IMAGE_REF = f"{IMAGE_REPO}:{IMAGE_TAG}"
 
 
@@ -130,12 +131,40 @@ def build_docker_archive(binaries: list[Path], out_tar: Path) -> Path:
     return out_tar
 
 
+def confine_output(requested: str, allowed_bases: list[str]) -> Path:
+    """Resolve a user-supplied output path and require a `.tar` file inside one of allowed_bases."""
+    real = os.path.realpath(requested)
+    if not real.endswith(".tar"):
+        raise ValueError(f"output {requested} must be a .tar file")
+    for base in allowed_bases:
+        real_base = os.path.realpath(base)
+        if os.path.commonpath([real_base, real]) == real_base and real != real_base:
+            return Path(real)
+    raise ValueError(f"output {requested} must be inside one of: {', '.join(allowed_bases)}")
+
+
+def allowed_output_bases(repo_root: Path) -> list[str]:
+    """Where the image archive may be written: this repository, the airgap bundle, or the working directory."""
+    bases = [str(repo_root), os.getcwd()]
+    bundle_dir = os.environ.get("MVC_BUNDLE_DIR")
+    if bundle_dir:
+        bases.append(bundle_dir)
+    return bases
+
+
 def main() -> int:
     services_dir = Path(__file__).resolve().parent
     repo_root = services_dir.parent
     args = [a for a in sys.argv[1:] if a != "--regen-proto"]
     regen_proto = "--regen-proto" in sys.argv[1:]
-    out_tar = Path(args[0]) if args else repo_root / ".cache" / "mvc-time-services.tar"
+    if args:
+        try:
+            out_tar = confine_output(args[0], allowed_output_bases(repo_root))
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    else:
+        out_tar = repo_root / ".cache" / "mvc-time-services.tar"
     out_bin = repo_root / ".cache" / "bin"
 
     gen_files = list((services_dir / "gen").rglob("*.go"))

@@ -5,18 +5,26 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   lint-validate-unit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: DeterminateSystems/nix-installer-action@v14
+      - uses: DeterminateSystems/nix-installer-action@da36cb69b1c3247ad7a1f931ebfd954a1105ef14 # v14
 
       - name: Ruff lint & format check
         run: |
           nix develop --command ruff check .
           nix develop --command ruff format --check .
+
+      - name: Python lock file is current
+        run: nix develop --command uv lock --check
 
       - name: OpenTofu format & validate
         run: |
@@ -43,5 +51,7 @@ jobs:
         run: |
           nix develop --command pytest -m unit \
             --cov=scripts.compare_os_sloc \
+            --cov=harness.airgap_http_server \
+            --cov=harness.tls \
             --cov-report=term-missing \
             --cov-fail-under=80

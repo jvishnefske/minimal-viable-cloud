@@ -103,8 +103,32 @@ variable "ssh_public_key_path" {
 
 variable "airgap_http_base" {
   type        = string
-  default     = "http://10.20.0.1:8090/airgap"
-  description = "Internal airgap HTTP server base URL reachable from guest VMs."
+  description = "Internal airgap HTTPS artifact server base URL reachable from guest VMs."
+
+  validation {
+    condition     = startswith(var.airgap_http_base, "https://")
+    error_message = "airgap_http_base must be an https:// URL; guests verify it against airgap_ca_pem."
+  }
+}
+
+variable "airgap_ca_pem" {
+  type        = string
+  description = "PEM certificate of the session CA that signed the airgap artifact server certificate."
+
+  validation {
+    condition     = can(regex("-----BEGIN CERTIFICATE-----", var.airgap_ca_pem))
+    error_message = "airgap_ca_pem must contain a PEM certificate."
+  }
+}
+
+variable "airgap_dns_server" {
+  type        = string
+  description = "Upstream DNS server on the Proxmox bridge that in-cluster DNS forwards to."
+
+  validation {
+    condition     = can(cidrhost("${var.airgap_dns_server}/32", 0))
+    error_message = "airgap_dns_server must be an IPv4 address."
+  }
 }
 
 variable "oci_images" {

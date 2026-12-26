@@ -18,4 +18,5 @@ def test_iac_ubuntu_core_istio_gitless_flux(
 ) -> None:
     trace_id, screenshot = run_iac_e2e_test(proxmox_harness, GUEST_UBUNTU_CORE, tmp_path)
     assert trace_id
-    assert screenshot.exists() and screenshot.name == f"grafana-{GUEST_UBUNTU_CORE['distro']}.png"
+    assert screenshot.exists()
+    assert screenshot.name == f"grafana-{GUEST_UBUNTU_CORE['distro']}.png"
