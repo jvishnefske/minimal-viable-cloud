@@ -15,6 +15,9 @@
         requests
         pyyaml
         playwright
+        typer
+        pydantic
+        hatchling
       ]);
       tfProviders = with pkgs.terraform-providers; [
         bpg_proxmox
