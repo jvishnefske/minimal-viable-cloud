@@ -154,13 +154,13 @@ def _iter_source_files(root: Path, rel_paths: Sequence[Path | str]) -> list[Path
     seen: set[str] = set()
     for rel in rel_paths:
         for p in _candidate_files(root / rel):
-            real = os.path.realpath(p)
-            if real in seen or not _within(real_root, real):
-                continue
             if any(part in IGNORED_DIR_NAMES for part in p.parts):
                 continue
+            real = os.path.realpath(p)
+            if os.path.commonpath([real_root, real]) != real_root or real in seen:
+                continue
             seen.add(real)
-            files.append(p)
+            files.append(Path(real))
     return files
 
 
@@ -188,7 +188,7 @@ def compare_os_sloc(
       - files: per-file SLOC mapping (repo-relative paths)
       - delta_vs_min_sloc: SLOC difference relative to the smallest implemented OS
     """
-    root = Path(repo_root) if repo_root is not None else REPO_ROOT
+    root = Path(os.path.realpath(repo_root if repo_root is not None else REPO_ROOT))
     mapping = os_paths if os_paths is not None else DEFAULT_OS_PATHS
 
     results: dict[str, dict[str, Any]] = {}

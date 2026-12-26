@@ -59,9 +59,10 @@ jobs:
             workflow_dispatch) seconds="${INPUT_SECONDS:-600}" ;;
             *) seconds=60 ;;
           esac
-          case "$seconds" in
-            ''|*[!0-9]*) echo "seconds must be a whole number" >&2; exit 2 ;;
-          esac
+          if ! [[ "$seconds" =~ ^[0-9]+$ ]]; then
+            echo "seconds must be a whole number" >&2
+            exit 2
+          fi
           mkdir -p ".fuzz-corpus/$TARGET" fuzz/artifacts
           cp --update=none "fuzz/corpus/$TARGET"/* ".fuzz-corpus/$TARGET/"
           PYTHONPATH=. python "fuzz/fuzz_${TARGET}.py" ".fuzz-corpus/$TARGET" \

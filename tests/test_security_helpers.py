@@ -84,8 +84,9 @@ def test_network_plan_rejects_bad_values(section: str, key: str, value: object) 
 def test_network_plan_requires_tables() -> None:
     with pytest.raises(ValueError):
         parse_network_plan({})
+    bridge_only = {"bridge": _plan_doc()["bridge"]}
     with pytest.raises(ValueError):
-        parse_network_plan({"bridge": _plan_doc()["bridge"]})
+        parse_network_plan(bridge_only)
 
 
 @pytest.mark.unit
