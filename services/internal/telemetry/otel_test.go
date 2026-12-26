@@ -5,8 +5,10 @@ import (
 	"testing"
 )
 
+const testTempoEndpoint = "tempo:4318"
+
 func TestNormalizeOTLPEndpoint(t *testing.T) {
-	httpURL := (&url.URL{Scheme: "http", Host: "tempo:4318"}).String()
+	httpURL := (&url.URL{Scheme: "http", Host: testTempoEndpoint}).String()
 	httpsURL := (&url.URL{Scheme: "https", Host: "tempo.mvc.svc.cluster.local:4318", Path: "/"}).String()
 
 	tests := []struct {
@@ -14,10 +16,10 @@ func TestNormalizeOTLPEndpoint(t *testing.T) {
 		raw  string
 		want string
 	}{
-		{name: "empty defaults to short service name", raw: "", want: "tempo:4318"},
-		{name: "whitespace defaults to short service name", raw: "   ", want: "tempo:4318"},
-		{name: "bare host:port preserved", raw: "tempo:4318", want: "tempo:4318"},
-		{name: "http prefix stripped", raw: httpURL, want: "tempo:4318"},
+		{name: "empty defaults to short service name", raw: "", want: testTempoEndpoint},
+		{name: "whitespace defaults to short service name", raw: "   ", want: testTempoEndpoint},
+		{name: "bare host:port preserved", raw: testTempoEndpoint, want: testTempoEndpoint},
+		{name: "http prefix stripped", raw: httpURL, want: testTempoEndpoint},
 		{name: "https prefix and trailing slash stripped", raw: httpsURL, want: "tempo.mvc.svc.cluster.local:4318"},
 	}
 
