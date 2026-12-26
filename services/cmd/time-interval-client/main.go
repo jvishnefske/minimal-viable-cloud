@@ -22,6 +22,7 @@ import (
 
 	intervalv1 "github.com/minimal-viable-cloud/services/gen/interval/v1"
 	"github.com/minimal-viable-cloud/services/gen/interval/v1/intervalv1connect"
+	"github.com/minimal-viable-cloud/services/internal/serviceurl"
 	"github.com/minimal-viable-cloud/services/internal/telemetry"
 )
 
@@ -68,9 +69,14 @@ func main() {
 		log.Fatalf("otelconnect interceptor: %v", err)
 	}
 
-	intervalServerURL := os.Getenv("TIME_INTERVAL_SERVER_URL")
-	if intervalServerURL == "" {
-		intervalServerURL = "http://time-interval-server.mvc.svc.cluster.local:8081"
+	intervalServerURL, err := serviceurl.FromEnv(serviceurl.Spec{
+		AddrEnv:      "TIME_INTERVAL_SERVER_ADDR",
+		SchemeEnv:    "TIME_INTERVAL_SERVER_SCHEME",
+		LegacyURLEnv: "TIME_INTERVAL_SERVER_URL",
+		DefaultAddr:  "time-interval-server:8081",
+	})
+	if err != nil {
+		log.Fatalf("resolve time-interval-server address: %v", err)
 	}
 
 	client := intervalv1connect.NewTimeIntervalServiceClient(

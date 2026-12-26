@@ -21,10 +21,10 @@ spec:
           env:
             - name: LISTEN_ADDR
               value: ":8081"
-            - name: TIME_SERVER_URL
-              value: "http://time-server.mvc.svc.cluster.local:8080"
+            - name: TIME_SERVER_ADDR
+              value: "time-server:8080"
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
-              value: "tempo.mvc.svc.cluster.local:4318"
+              value: "tempo:4318"
             - name: OS_DISTRO
               value: "unknown"
           ports:
@@ -46,6 +46,7 @@ spec:
   selector:
     app: time-interval-server
   ports:
-    - name: http
+    - name: http-rpc
+      appProtocol: http
       port: 8081
       targetPort: 8081
