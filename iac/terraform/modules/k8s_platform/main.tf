@@ -33,8 +33,17 @@ resource "null_resource" "istio_and_flux" {
 
       if [ "${var.enable_istio}" = "true" ]; then
         apply_split_manifest /srv/airgap/manifests/istio-install.yaml "--server-side --force-conflicts"
-        if ! ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
-          "$KUBECTL -n istio-system wait --for=condition=Available deployment/istiod --timeout=4m && for i in \$(seq 1 30); do $KUBECTL get mutatingwebhookconfiguration istio-sidecar-injector -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | grep -q '.' && break; sleep 2; done"; then
+        if ! ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} bash -s <<WAITISTIO
+set -euo pipefail
+$KUBECTL -n istio-system wait --for=condition=Available deployment/istiod --timeout=4m
+timeout 60 bash -c '
+  exec 3< <(exec $KUBECTL get mutatingwebhookconfiguration istio-sidecar-injector --watch --no-headers -o custom-columns=CA:.webhooks[0].clientConfig.caBundle)
+  pid=\$!
+  trap "exec 3<&-; kill \$pid 2>/dev/null || true" EXIT
+  grep -q -m 1 "^[A-Za-z0-9]" <&3
+'
+WAITISTIO
+        then
           ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
             "$KUBECTL -n kube-system get pods -o wide; $KUBECTL -n istio-system get pods -o wide; $KUBECTL -n istio-system describe pods; $KUBECTL -n istio-system logs deploy/istiod --tail=50 || true" >&2 || true
           exit 1

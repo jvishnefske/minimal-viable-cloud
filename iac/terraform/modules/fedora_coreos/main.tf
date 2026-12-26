@@ -109,12 +109,14 @@ resource "null_resource" "k3s_bootstrap" {
       PROXY="ssh $SSH_OPTS -p ${var.proxmox_ssh_port} -W %h:%p root@${var.proxmox_ssh_host}"
 
       echo "Waiting for SSH ${local.ssh_user}@${var.vm_ip} ..."
-      for i in $(seq 1 90); do
-        if ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${var.vm_ip} "echo ready" >/dev/null 2>&1; then
-          break
-        fi
-        sleep 4
-      done
+      python3 "${path.module}/../../scripts/wait_guest_ssh.py" \
+        --pve-host "${var.proxmox_ssh_host}" \
+        --pve-port "${var.proxmox_ssh_port}" \
+        --ssh-key "${var.ssh_private_key_path}" \
+        --vm-id "${var.vm_id}" \
+        --vm-ip "${var.vm_ip}" \
+        --user "${local.ssh_user}" \
+        --timeout 360
 
       ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${var.vm_ip} bash -s <<'REMOTE'
         set -euxo pipefail
@@ -135,12 +137,12 @@ resource "null_resource" "k3s_bootstrap" {
           INSTALL_K3S_EXEC="server --write-kubeconfig-mode=644 --disable=traefik --disable=servicelb --tls-san=127.0.0.1 --tls-san=${var.vm_ip}" \
           sh /tmp/k3s-install.sh
 
-        for i in $(seq 1 60); do
-          if sudo /usr/local/bin/k3s kubectl get nodes --no-headers 2>/dev/null | grep -q ' Ready '; then
-            break
-          fi
-          sleep 3
-        done
+        timeout 180 bash -c '
+          exec 3< <(exec sudo /usr/local/bin/k3s kubectl get nodes --watch --no-headers)
+          pid=$!
+          trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
+          grep -q -m 1 " Ready " <&3
+        '
         sudo /usr/local/bin/k3s kubectl get nodes
 
         for img in ${join(" ", var.oci_images)}; do

@@ -13,7 +13,6 @@ import socket
 import string
 import subprocess
 import textwrap
-import time
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +44,7 @@ from harness.config import (
 )
 from harness.images import ensure_ssh_keypair, load_airgap_manifest, pick_free_port
 from harness.tls import SessionPki, create_session_pki
+from harness.waiting import drain_stream_async, wait_for_file_log, wait_for_log
 from services.build_oci import (
     IMAGE_REF,
     SERVICE_IMAGE_TAR,
@@ -234,7 +234,7 @@ class ProxmoxHarness:
         if self._qemu_proc is not None and self._qemu_proc.poll() is None:
             log.info("Shutting down Proxmox VE VM...")
             try:
-                self.pve_ssh("nohup sh -c 'sleep 1; poweroff' >/dev/null 2>&1 &", check=False, timeout=10)
+                self.pve_ssh("systemctl poweroff --no-block", check=False, timeout=10)
                 self._qemu_proc.wait(timeout=45)
             except Exception:
                 _terminate_proc(self._qemu_proc, timeout=15)
@@ -340,6 +340,8 @@ class ProxmoxHarness:
         proc = subprocess.Popen(
             [
                 "ssh",
+                "-o",
+                "LogLevel=DEBUG1",
                 *self._ssh_base_args(),
                 "-p",
                 str(self.ssh_port),
@@ -354,59 +356,93 @@ class ProxmoxHarness:
             stderr=subprocess.PIPE,
         )
         self._port_forwards.append(proc)
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
+        try:
+            assert proc.stderr is not None
+            wait_for_log(
+                proc.stderr,
+                r"Local forwarding listening on|Entering interactive session",
+                timeout_s=15,
+            )
+            drain_stream_async(proc.stderr)
+            with socket.create_connection(("127.0.0.1", local_port), timeout=5):
+                return local_port, proc
+        except Exception as exc:
             if proc.poll() is not None:
-                err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                rem = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
                 self.stop_port_forward(proc)
-                raise RuntimeError(f"SSH port forward failed: {err}")
-            try:
-                with socket.create_connection(("127.0.0.1", local_port), timeout=1):
-                    return local_port, proc
-            except OSError:
-                time.sleep(0.3)
-
-        self.stop_port_forward(proc)
-        raise TimeoutError(
-            f"Timed out waiting for SSH port forward 127.0.0.1:{local_port} -> {target_host}:{target_port}"
-        )
+                raise RuntimeError(f"SSH port forward failed: {exc} {rem}".strip()) from exc
+            self.stop_port_forward(proc)
+            if isinstance(exc, TimeoutError):
+                raise TimeoutError(
+                    f"Timed out waiting for SSH port forward 127.0.0.1:{local_port} -> {target_host}:{target_port}"
+                ) from exc
+            raise
 
     def stop_port_forward(self, proc: subprocess.Popen[bytes]) -> None:
         if proc in self._port_forwards:
             self._port_forwards.remove(proc)
         _terminate_proc(proc, timeout=5)
 
+    def _check_qemu_alive(self) -> None:
+        if self._qemu_proc and self._qemu_proc.poll() is not None:
+            raise RuntimeError(f"Proxmox QEMU exited unexpectedly with code {self._qemu_proc.returncode}")
+
     def _wait_pve_ssh(self, timeout_s: int = 240) -> None:
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            if self._qemu_proc and self._qemu_proc.poll() is not None:
-                raise RuntimeError(f"Proxmox QEMU exited unexpectedly with code {self._qemu_proc.returncode}")
+        serial_log = self.session_dir / "pve-serial.log"
+        wait_for_file_log(
+            serial_log,
+            r"login:",
+            timeout_s=timeout_s,
+            abort_check=self._check_qemu_alive,
+        )
+        offset = serial_log.stat().st_size if serial_log.exists() else 0
+        for _ in range(20):
+            self._check_qemu_alive()
             try:
                 r = self.pve_ssh("echo pve-ssh-ok", check=False, timeout=10)
                 if r.returncode == 0 and "pve-ssh-ok" in r.stdout:
                     return
             except subprocess.TimeoutExpired:
                 pass
-            time.sleep(3)
+            wait_for_file_log(
+                serial_log,
+                r".+",
+                timeout_s=timeout_s,
+                start_offset=offset,
+                abort_check=self._check_qemu_alive,
+            )
+            offset = serial_log.stat().st_size if serial_log.exists() else offset
         raise TimeoutError("Timed out waiting for Proxmox VE SSH")
 
     def _wait_pve_services(self, timeout_s: int = 180) -> None:
         log.info("Waiting for Proxmox VE services (pve-cluster, pvedaemon, pveproxy)...")
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            try:
-                r = self.pve_ssh(
-                    "systemctl is-active pve-cluster pvedaemon pveproxy && ss -tln | grep -q ':8006'",
-                    check=False,
-                    timeout=15,
-                )
-                if r.returncode == 0:
-                    log.info("Proxmox VE services are active.")
-                    return
-            except subprocess.TimeoutExpired:
-                pass
-            time.sleep(3)
-        raise TimeoutError("Timed out waiting for Proxmox VE services to become active")
+        wait_script = textwrap.dedent(
+            f"""\
+            set -euo pipefail
+            check_ready() {{
+              systemctl is-active --quiet pve-cluster pvedaemon pveproxy && ss -tln | grep -q ':8006'
+            }}
+            if ! check_ready; then
+              timeout {timeout_s} bash -c '
+                exec 3< <(exec journalctl -u pve-cluster -u pvedaemon -u pveproxy -f -n 20 --no-pager)
+                pid=$!
+                trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
+                while read -r _line <&3; do
+                  if systemctl is-active --quiet pve-cluster pvedaemon pveproxy && ss -tln | grep -q ":8006"; then
+                    exit 0
+                  fi
+                done
+                exit 1
+              '
+            fi
+            check_ready
+            """
+        )
+        r = self.pve_ssh(wait_script, check=False, timeout=timeout_s + 15)
+        if r.returncode == 0:
+            log.info("Proxmox VE services are active.")
+            return
+        raise TimeoutError(f"Timed out waiting for Proxmox VE services to become active: {r.stderr.strip()}")
 
     def _configure_tls(self) -> None:
         """Issue session certificates and install them for pveproxy and the airgap artifact server."""
@@ -435,9 +471,22 @@ class ProxmoxHarness:
             cat {PVE_TLS_DIR}/pve-api.pem {PVE_TLS_DIR}/ca.pem > /etc/pve/local/pveproxy-ssl.pem
             cp {PVE_TLS_DIR}/pve-api.key /etc/pve/local/pveproxy-ssl.key
             systemctl restart pveproxy
+            if ! curl -fsS --cacert {PVE_TLS_DIR}/ca.pem https://127.0.0.1:8006/ >/dev/null 2>&1; then
+              INVOC=$(systemctl show -p InvocationID --value pveproxy.service)
+              timeout 60 bash -c '
+                exec 3< <(exec journalctl _SYSTEMD_INVOCATION_ID="'"$INVOC"'" -f --no-pager)
+                pid=$!
+                trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
+                while read -r _line <&3; do
+                  curl -fsS --cacert {PVE_TLS_DIR}/ca.pem https://127.0.0.1:8006/ >/dev/null 2>&1 && exit 0
+                done
+                exit 1
+              '
+            fi
+            curl -fsS --cacert {PVE_TLS_DIR}/ca.pem https://127.0.0.1:8006/ >/dev/null
             """
         )
-        self.pve_ssh(install_api_cert, timeout=60)
+        self.pve_ssh(install_api_cert, timeout=90)
         log.info("Installed session CA-signed certificates for pveproxy and the airgap artifact server")
 
     def _configure_random_password_and_auth(self) -> None:
@@ -457,29 +506,24 @@ class ProxmoxHarness:
             check=True,
         )
 
-        deadline = time.monotonic() + 60
-        last_err: Exception | None = None
-        while time.monotonic() < deadline:
-            try:
-                resp = requests.post(
-                    f"{self.api_base}/access/ticket",
-                    data={"username": "root@pam", "password": saved_password},
-                    verify=str(self.ca_cert_path),
-                    timeout=10,
-                )
-                resp.raise_for_status()
-                data = resp.json()["data"]
-                self.api_ticket = data["ticket"]
-                ver = self.api_get("/version")
-                log.info(
-                    "Authenticated to Proxmox VE API with random password (PVE %s)",
-                    ver.get("version", "unknown"),
-                )
-                return
-            except (requests.RequestException, ValueError, KeyError) as exc:
-                last_err = exc
-                time.sleep(2)
-        raise RuntimeError(f"Failed to authenticate to Proxmox VE API: {last_err}")
+        try:
+            resp = requests.post(
+                f"{self.api_base}/access/ticket",
+                data={"username": "root@pam", "password": saved_password},
+                verify=str(self.ca_cert_path),
+                timeout=30,
+            )
+            resp.raise_for_status()
+            data = resp.json()["data"]
+            self.api_ticket = data["ticket"]
+            ver = self.api_get("/version")
+            log.info(
+                "Authenticated to Proxmox VE API with random password (PVE %s)",
+                ver.get("version", "unknown"),
+            )
+            return
+        except (requests.RequestException, ValueError, KeyError) as exc:
+            raise RuntimeError(f"Failed to authenticate to Proxmox VE API: {exc}") from exc
 
     def api_get(self, path: str) -> Any:
         resp = requests.get(
@@ -536,7 +580,7 @@ class ProxmoxHarness:
             After=network.target
 
             [Service]
-            Type=simple
+            Type=notify
             Environment=AIRGAP_PORT={PVE_GIT_PORT}
             Environment=AIRGAP_ROOT=/srv/airgap
             Environment=AIRGAP_TLS_CERT={PVE_TLS_DIR}/airgap-server.pem
@@ -549,7 +593,6 @@ class ProxmoxHarness:
             UNIT
             systemctl daemon-reload
             systemctl restart mvc-airgap-http.service
-            sleep 1
             ss -tln | grep -q ':{PVE_GIT_PORT}'
             # The artifact server must present the session certificate for the bridge address.
             test "$(curl -sS --cacert {PVE_TLS_DIR}/ca.pem -o /dev/null -w '%{{http_code}}' \
@@ -621,7 +664,7 @@ class ProxmoxHarness:
             cat > /etc/mvc-registry/config.yml <<'REGCFG'
             version: 0.1
             log:
-              level: warn
+              level: info
             storage:
               filesystem:
                 rootdirectory: /var/lib/mvc-registry
@@ -645,7 +688,13 @@ class ProxmoxHarness:
 
             systemctl daemon-reload
             systemctl restart mvc-oci-registry.service
-            sleep 1
+            INVOC=$(systemctl show -p InvocationID --value mvc-oci-registry.service)
+            timeout 30 bash -c '
+              exec 3< <(exec journalctl _SYSTEMD_INVOCATION_ID="'"$INVOC"'" -f --no-pager)
+              pid=$!
+              trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
+              grep -q -m 1 "listening on" <&3
+            '
             curl -fsS http://127.0.0.1:{PVE_OCI_REGISTRY_PORT}/v2/
             """
         )
@@ -681,7 +730,12 @@ class ProxmoxHarness:
 
             pveceph mon create
             test -d /var/lib/ceph/mgr/ceph-{PVE_HOSTNAME} || pveceph mgr create
-            sleep 2
+            timeout 60 bash -c '
+              exec 3< <(exec ceph -w)
+              pid=$!
+              trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
+              grep -q -m 1 "HEALTH_" <&3
+            '
 
             ceph config set global osd_pool_default_size 1
             ceph config set global osd_pool_default_min_size 1
@@ -691,12 +745,17 @@ class ProxmoxHarness:
 
             pveceph osd create /dev/vdb
 
-            for i in $(seq 1 60); do
-              if ceph osd stat | grep -qE '1 up.*1 in'; then
-                break
-              fi
-              sleep 2
-            done
+            if ! ceph osd stat | grep -qE '1 up.*1 in'; then
+              timeout 120 bash -c '
+                exec 3< <(exec ceph -w)
+                pid=$!
+                trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
+                while read -r _line <&3; do
+                  ceph osd stat | grep -qE "1 up.*1 in" && exit 0
+                done
+                exit 1
+              '
+            fi
             ceph osd stat | grep -qE '1 up.*1 in'
 
             pveceph pool create {CEPH_POOL_NAME} --size 1 --min_size 1 --pg_num 32 --add_storages 1
@@ -705,12 +764,17 @@ class ProxmoxHarness:
             pvesm status | grep -q '^{CEPH_STORAGE_ID} ' || \
               pvesm add rbd {CEPH_STORAGE_ID} --pool {CEPH_POOL_NAME} --content images,rootdir --krbd 0
 
-            for i in $(seq 1 30); do
-              if ceph -s | grep -q 'active+clean'; then
-                break
-              fi
-              sleep 2
-            done
+            if ! ceph -s | grep -q 'active+clean'; then
+              timeout 60 bash -c '
+                exec 3< <(exec ceph -w)
+                pid=$!
+                trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
+                while read -r _line <&3; do
+                  ceph -s | grep -q "active+clean" && exit 0
+                done
+                exit 1
+              '
+            fi
 
             ceph -s
             pvesm status
@@ -805,7 +869,7 @@ class ProxmoxHarness:
             After=network.target
 
             [Service]
-            Type=simple
+            Type=notify
             Environment=LB_PORT={lb_port}
             Environment=LB_BACKENDS={backends_env}
             Environment=LB_APP_PORT={app_port}
@@ -818,7 +882,6 @@ class ProxmoxHarness:
             LBUNIT
             systemctl daemon-reload
             systemctl restart mvc-ha-lb.service
-            sleep 1
             curl -fsS http://127.0.0.1:{lb_port}/_lb/status >/dev/null
             """
         )
@@ -843,7 +906,7 @@ class ProxmoxHarness:
         self.pve_ssh(
             f"if qm status {vmid} >/dev/null 2>&1; then "
             f"qm stop {vmid} --skiplock 1 || true; "
-            f"sleep 2; "
+            f"qm wait {vmid} --timeout 30 || true; "
             f"qm destroy {vmid} --purge 1 --destroy-unreferenced-disks 1 || true; "
             f"fi",
             check=False,

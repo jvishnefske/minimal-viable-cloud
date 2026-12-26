@@ -113,12 +113,14 @@ resource "null_resource" "k3s_primary_init" {
       PROXY="ssh $SSH_OPTS -p ${var.proxmox_ssh_port} -W %h:%p root@${var.proxmox_ssh_host}"
 
       echo "Waiting for SSH ${local.ssh_user}@${local.primary.ip} (HA primary)..."
-      for i in $(seq 1 90); do
-        if ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${local.primary.ip} "echo ready" >/dev/null 2>&1; then
-          break
-        fi
-        sleep 4
-      done
+      python3 "${path.module}/../../scripts/wait_guest_ssh.py" \
+        --pve-host "${var.proxmox_ssh_host}" \
+        --pve-port "${var.proxmox_ssh_port}" \
+        --ssh-key "${var.ssh_private_key_path}" \
+        --vm-id "${local.primary.vm_id}" \
+        --vm-ip "${local.primary.ip}" \
+        --user "${local.ssh_user}" \
+        --timeout 360
 
       ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${local.primary.ip} bash -s <<'REMOTE'
         set -euxo pipefail
@@ -139,23 +141,18 @@ resource "null_resource" "k3s_primary_init" {
           INSTALL_K3S_EXEC="server --cluster-init --write-kubeconfig-mode=644 --disable=traefik --disable=servicelb --node-ip=${local.primary.ip} ${local.tls_sans}" \
           sh /tmp/k3s-install.sh
 
-        for i in $(seq 1 60); do
-          if sudo /usr/local/bin/k3s kubectl get nodes --no-headers 2>/dev/null | grep -q ' Ready '; then
-            break
-          fi
-          sleep 3
-        done
+        timeout 180 bash -c '
+          exec 3< <(exec sudo /usr/local/bin/k3s kubectl get nodes --watch --no-headers)
+          pid=$!
+          trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
+          grep -q -m 1 " Ready " <&3
+        '
 
         for img in ${join(" ", var.oci_images)}; do
           case "$img" in
             *calico*|*coredns*|*pause*) continue ;;
           esac
-          for attempt in 1 2 3; do
-            if curl -fsSL "${var.airgap_http_base}/oci-images/$img" | sudo /usr/local/bin/k3s ctr images import -; then
-              break
-            fi
-            sleep 3
-          done
+          curl -fsSL "${var.airgap_http_base}/oci-images/$img" | sudo /usr/local/bin/k3s ctr images import -
         done
       REMOTE
     EOT
@@ -176,14 +173,18 @@ resource "null_resource" "k3s_ha_join" {
       SSH_OPTS="-F /dev/null -i ${var.ssh_private_key_path} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR"
       PROXY="ssh $SSH_OPTS -p ${var.proxmox_ssh_port} -W %h:%p root@${var.proxmox_ssh_host}"
 
-      for NODE_IP in ${join(" ", [for n in slice(var.ha_nodes, 1, length(var.ha_nodes)) : n.ip])}; do
+      for NODE_SPEC in ${join(" ", [for n in slice(var.ha_nodes, 1, length(var.ha_nodes)) : "${n.vm_id}:${n.ip}"])}; do
+        NODE_VMID="$${NODE_SPEC%%:*}"
+        NODE_IP="$${NODE_SPEC#*:}"
         echo "Waiting for SSH ${local.ssh_user}@$NODE_IP (HA join)..."
-        for i in $(seq 1 90); do
-          if ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@$NODE_IP "echo ready" >/dev/null 2>&1; then
-            break
-          fi
-          sleep 4
-        done
+        python3 "${path.module}/../../scripts/wait_guest_ssh.py" \
+          --pve-host "${var.proxmox_ssh_host}" \
+          --pve-port "${var.proxmox_ssh_port}" \
+          --ssh-key "${var.ssh_private_key_path}" \
+          --vm-id "$NODE_VMID" \
+          --vm-ip "$NODE_IP" \
+          --user "${local.ssh_user}" \
+          --timeout 360
 
         ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@$NODE_IP "NODE_IP=$NODE_IP bash -s" <<'REMOTE'
 set -euxo pipefail
@@ -208,26 +209,22 @@ for img in ${join(" ", var.oci_images)}; do
   case "$img" in
     *calico*|*coredns*|*pause*) continue ;;
   esac
-  for attempt in 1 2 3; do
-    if curl -fsSL "${var.airgap_http_base}/oci-images/$img" | sudo /usr/local/bin/k3s ctr images import -; then
-      break
-    fi
-    sleep 3
-  done
+  curl -fsSL "${var.airgap_http_base}/oci-images/$img" | sudo /usr/local/bin/k3s ctr images import -
 done
 REMOTE
       done
 
-      # Wait until all 3 HA nodes report Ready
+      # Wait until all 3 HA nodes report Ready via Kubernetes watch stream
       ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${local.survivor.ip} bash -s <<'WAITALL'
 set -euxo pipefail
-for i in $(seq 1 90); do
-  READY=$(sudo /usr/local/bin/k3s kubectl get nodes --no-headers 2>/dev/null | grep -c ' Ready ' || true)
-  if [ "$READY" -ge ${length(var.ha_nodes)} ]; then
-    break
-  fi
-  sleep 3
-done
+timeout 270 bash -c '
+  exec 3< <(exec sudo /usr/local/bin/k3s kubectl get nodes --watch --no-headers)
+  pid=$!
+  trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
+  awk '\''
+    { state[$1] = $2; n = 0; for (k in state) if (state[k] ~ /(^|,)Ready(,|$)/) n++; if (n >= ${length(var.ha_nodes)}) exit 0 }
+  '\'' <&3
+'
 sudo /usr/local/bin/k3s kubectl get nodes -o wide
 test "$(sudo /usr/local/bin/k3s kubectl get nodes --no-headers | grep -c ' Ready ')" -eq ${length(var.ha_nodes)}
 WAITALL

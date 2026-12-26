@@ -13,6 +13,7 @@ import textwrap
 import threading
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from typing import Any
 import requests
 
 from harness.proxmox import ProxmoxHarness
+from harness.waiting import wait_until, wait_with_process_stream
 
 log = logging.getLogger(__name__)
 
@@ -34,6 +36,7 @@ HA_LB_SCRIPT = textwrap.dedent(
     import http.server
     import json
     import os
+    import socket
     import socketserver
     import threading
     import time
@@ -47,6 +50,9 @@ HA_LB_SCRIPT = textwrap.dedent(
     RISE_THRESHOLD = int(os.environ.get("LB_RISE", "2"))
 
     lock = threading.Lock()
+    state_cond = threading.Condition(lock)
+    stop_event = threading.Event()
+    state_version = 0
     state = {
         ip: {
             "healthy": False,
@@ -58,6 +64,26 @@ HA_LB_SCRIPT = textwrap.dedent(
         for ip in BACKENDS
     }
     rr_index = 0
+
+
+    def sd_notify(msg: str) -> None:
+        addr = os.environ.get("NOTIFY_SOCKET")
+        if not addr:
+            return
+        sock_addr = "\\0" + addr[1:] if addr.startswith("@") else addr
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(msg.encode("utf-8"), sock_addr)
+
+
+    def status_snapshot_bytes() -> bytes:
+        return json.dumps(
+            {
+                "check_interval_s": CHECK_INTERVAL,
+                "fall": FALL_THRESHOLD,
+                "rise": RISE_THRESHOLD,
+                "backends": state,
+            }
+        ).encode("utf-8")
 
 
     def probe_backend(ip: str) -> bool:
@@ -79,10 +105,12 @@ HA_LB_SCRIPT = textwrap.dedent(
 
 
     def health_loop() -> None:
-        while True:
+        global state_version
+        while not stop_event.is_set():
             results = {ip: probe_backend(ip) for ip in BACKENDS}
             now = time.time()
-            with lock:
+            changed = False
+            with state_cond:
                 for ip, ok in results.items():
                     s = state[ip]
                     if ok:
@@ -92,6 +120,7 @@ HA_LB_SCRIPT = textwrap.dedent(
                             s["healthy"] = True
                             s["last_change_ts"] = now
                             s["transitions"].append({"ts": now, "healthy": True})
+                            changed = True
                     else:
                         s["consecutive_fail"] += 1
                         s["consecutive_ok"] = 0
@@ -99,7 +128,11 @@ HA_LB_SCRIPT = textwrap.dedent(
                             s["healthy"] = False
                             s["last_change_ts"] = now
                             s["transitions"].append({"ts": now, "healthy": False})
-            time.sleep(CHECK_INTERVAL)
+                            changed = True
+                if changed:
+                    state_version += 1
+                    state_cond.notify_all()
+            stop_event.wait(CHECK_INTERVAL)
 
 
     def pick_healthy_order() -> list[str]:
@@ -116,17 +149,32 @@ HA_LB_SCRIPT = textwrap.dedent(
     class LBHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def _stream_events(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            seen = -1
+            try:
+                while not stop_event.is_set():
+                    with state_cond:
+                        if seen == state_version:
+                            state_cond.wait()
+                        seen = state_version
+                        line = status_snapshot_bytes() + b"\\n"
+                    self.wfile.write(line)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+
         def _proxy(self) -> None:
+            if self.path == "/_lb/events":
+                self._stream_events()
+                return
             if self.path == "/_lb/status":
                 with lock:
-                    payload = json.dumps(
-                        {
-                            "check_interval_s": CHECK_INTERVAL,
-                            "fall": FALL_THRESHOLD,
-                            "rise": RISE_THRESHOLD,
-                            "backends": state,
-                        }
-                    ).encode("utf-8")
+                    payload = status_snapshot_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
@@ -205,6 +253,7 @@ HA_LB_SCRIPT = textwrap.dedent(
         t = threading.Thread(target=health_loop, daemon=True)
         t.start()
         with ThreadedTCPServer(("0.0.0.0", LB_PORT), LBHandler) as srv:
+            sd_notify("READY=1")
             srv.serve_forever()
     """
 )
@@ -274,6 +323,7 @@ class ContinuousLoadTester:
         self.pause_between_requests_s = pause_between_requests_s
 
         self._lock = threading.Lock()
+        self._sample_cond = threading.Condition(self._lock)
         self._stop = threading.Event()
         self._phase = "baseline"
         self._samples: list[RequestSample] = []
@@ -302,6 +352,8 @@ class ContinuousLoadTester:
 
     def stop(self) -> None:
         self._stop.set()
+        with self._sample_cond:
+            self._sample_cond.notify_all()
         for t in self._threads:
             t.join(timeout=10)
         self._threads.clear()
@@ -314,6 +366,41 @@ class ContinuousLoadTester:
     def phase_samples(self, phase: str) -> list[RequestSample]:
         with self._lock:
             return [s for s in self._samples if s.phase == phase]
+
+    def wait_for_samples(
+        self,
+        phase: str,
+        *,
+        min_total: int = 0,
+        min_ok: int = 0,
+        min_backends: int = 0,
+        required_backends: set[str] | None = None,
+        timeout_s: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> list[RequestSample]:
+        """Block reactively on sample arrival until ``phase`` meets the target counts/backends."""
+        deadline = clock() + timeout_s
+        required = required_backends or set()
+        with self._sample_cond:
+            while True:
+                matching = [s for s in self._samples if s.phase == phase]
+                ok_samples = [s for s in matching if s.status_code == 200]
+                backends = {s.backend for s in ok_samples if s.backend}
+                if (
+                    len(matching) >= min_total
+                    and len(ok_samples) >= min_ok
+                    and len(backends) >= min_backends
+                    and required.issubset(backends)
+                ):
+                    return matching
+                remaining = deadline - clock()
+                if remaining <= 0 or self._stop.is_set():
+                    raise TimeoutError(
+                        f"Timed out waiting for phase {phase!r} samples "
+                        f"(got total={len(matching)}/{min_total}, ok={len(ok_samples)}/{min_ok}, "
+                        f"backends={sorted(backends)})"
+                    )
+                self._sample_cond.wait(timeout=remaining)
 
     def _worker(self) -> None:
         session = requests.Session()
@@ -350,10 +437,11 @@ class ContinuousLoadTester:
                     backend=backend,
                     error=err_str,
                 )
-                with self._lock:
+                with self._sample_cond:
                     self._samples.append(sample)
+                    self._sample_cond.notify_all()
                 if self.pause_between_requests_s > 0:
-                    time.sleep(self.pause_between_requests_s)
+                    self._stop.wait(self.pause_between_requests_s)
         finally:
             session.close()
 
@@ -580,13 +668,20 @@ def wait_for_etcd_quorum_and_stability(
     *,
     ssh_user: str = "core",
     timeout_s: int = 300,
+    k8s_env: dict[str, str] | None = None,
+    wait_next: Callable[[float], None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """Wait until all etcd members report healthy AND leader/raftTerm stay stable across consecutive probes."""
-    deadline = time.monotonic() + timeout_s
+    """Wait until all etcd members report healthy AND leader/raftTerm stay stable across consecutive probes.
+
+    Reacts to live Kubernetes lease renewals (every Lease write commits to etcd) when ``k8s_env``
+    is provided, or accepts an injectable ``wait_next`` callback for deterministic unit testing.
+    """
     last_info: dict[str, Any] = {}
     stability = _EtcdStability(member_count=len(member_ips))
 
-    while time.monotonic() < deadline:
+    def _probe_once() -> dict[str, Any] | None:
+        nonlocal last_info
         try:
             last_info = query_etcd_member_health(pve, member_ips, ssh_user=ssh_user)
             if stability.observe(last_info):
@@ -601,6 +696,23 @@ def wait_for_etcd_quorum_and_stability(
         except Exception as exc:
             log.debug("Waiting for etcd health: %s", exc)
             stability.checks = 0
-        time.sleep(3)
+        return None
 
-    raise TimeoutError(f"Timed out waiting for {len(member_ips)}/3 healthy stable etcd cluster; last={last_info}")
+    desc = f"{len(member_ips)}/{len(member_ips)} healthy stable etcd cluster (last={last_info})"
+    try:
+        if wait_next is not None:
+            return wait_until(_probe_once, wait_next, timeout_s, clock=clock, description=desc)
+        if k8s_env is not None:
+            return wait_with_process_stream(
+                ["kubectl", "get", "leases", "-A", "--watch", "--no-headers"],
+                _probe_once,
+                timeout_s,
+                env=k8s_env,
+                clock=clock,
+                description=desc,
+            )
+        return wait_until(_probe_once, None, timeout_s, clock=clock, description=desc)
+    except TimeoutError as exc:
+        raise TimeoutError(
+            f"Timed out waiting for {len(member_ips)}/{len(member_ips)} healthy stable etcd cluster; last={last_info}"
+        ) from exc

@@ -137,12 +137,14 @@ resource "null_resource" "microk8s_bootstrap" {
       PROXY="ssh $SSH_OPTS -p ${var.proxmox_ssh_port} -W %h:%p root@${var.proxmox_ssh_host}"
 
       echo "Waiting for SSH ${local.ssh_user}@${var.vm_ip} (Ubuntu Core install + first boot)..."
-      for i in $(seq 1 120); do
-        if ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${var.vm_ip} "echo ready" >/dev/null 2>&1; then
-          break
-        fi
-        sleep 4
-      done
+      python3 "${path.module}/../../scripts/wait_guest_ssh.py" \
+        --pve-host "${var.proxmox_ssh_host}" \
+        --pve-port "${var.proxmox_ssh_port}" \
+        --ssh-key "${var.ssh_private_key_path}" \
+        --vm-id "${var.vm_id}" \
+        --vm-ip "${var.vm_ip}" \
+        --user "${local.ssh_user}" \
+        --timeout 480
 
       ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${var.vm_ip} \
         "grep -q 'Ubuntu Core' /etc/os-release && sudo snap wait system seed.loaded"
@@ -160,13 +162,19 @@ resource "null_resource" "microk8s_bootstrap" {
 
       ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${local.ssh_user}@${var.vm_ip} bash -s <<'WAITCTR'
         set -euo pipefail
-        for i in $(seq 1 60); do
-          if sudo microk8s ctr version >/dev/null 2>&1; then
-            exit 0
-          fi
-          sleep 3
-        done
-        exit 1
+        sudo systemctl start snap.microk8s.daemon-containerd.service
+        if ! sudo microk8s ctr version >/dev/null 2>&1; then
+          timeout 180 bash -c '
+            exec 3< <(exec journalctl -u snap.microk8s.daemon-containerd.service -f -n 20 --no-pager)
+            pid=$!
+            trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
+            while read -r _line <&3; do
+              sudo microk8s ctr version >/dev/null 2>&1 && exit 0
+            done
+            exit 1
+          '
+        fi
+        sudo microk8s ctr version >/dev/null
       WAITCTR
 
       for img in ${join(" ", var.oci_images)}; do
@@ -180,13 +188,18 @@ resource "null_resource" "microk8s_bootstrap" {
         sudo microk8s status --wait-ready --timeout 240
         sudo microk8s enable dns:${var.dns_server}
 
-        for i in $(seq 1 60); do
-          if sudo microk8s kubectl get nodes --no-headers 2>/dev/null | grep -q ' Ready ' && \
-             sudo microk8s kubectl -n kube-system get pods -l k8s-app=kube-dns --no-headers 2>/dev/null | grep -q 'Running'; then
-            break
-          fi
-          sleep 5
-        done
+        timeout 300 bash -c '
+          exec 3< <(exec sudo microk8s kubectl get nodes --watch --no-headers)
+          pid=$!
+          trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
+          grep -q -m 1 " Ready " <&3
+        '
+        timeout 300 bash -c '
+          exec 3< <(exec sudo microk8s kubectl -n kube-system get pods -l k8s-app=kube-dns --watch --no-headers)
+          pid=$!
+          trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
+          grep -q -m 1 "Running" <&3
+        '
         sudo microk8s kubectl get nodes
       REMOTE
     EOT

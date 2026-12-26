@@ -16,7 +16,6 @@ import json
 import logging
 import os
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -43,30 +42,33 @@ from harness.rolling import (
     summarize_samples,
     wait_for_etcd_quorum_and_stability,
 )
+from harness.waiting import wait_for_process_condition, wait_for_stream_condition
 from tests.iac_helpers import _run, deploy_gitops, rewrite_kubeconfig_server
 
 log = logging.getLogger(__name__)
 
 
 def _wait_k8s_nodes_ready(k8s_env: dict[str, str], expected_count: int, timeout_s: int = 300) -> None:
-    deadline = time.monotonic() + timeout_s
-    last_out = ""
-    while time.monotonic() < deadline:
-        res = subprocess.run(
-            ["kubectl", "get", "nodes", "--no-headers"],
-            env=k8s_env,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        if res.returncode == 0:
-            last_out = res.stdout.strip()
-            ready = sum(1 for line in last_out.splitlines() if " Ready " in f" {line} ")
-            if ready == expected_count:
-                log.info("All %d/%d Kubernetes nodes Ready:\n%s", ready, expected_count, last_out)
-                return
-        time.sleep(4)
-    raise TimeoutError(f"Timed out waiting for {expected_count} Ready nodes; last:\n{last_out}")
+    node_states: dict[str, str] = {}
+
+    def _on_node_line(line: str) -> dict[str, str] | None:
+        parts = line.split()
+        if len(parts) < 2:
+            return None
+        node_states[parts[0]] = parts[1]
+        ready = sum(1 for status in node_states.values() if "Ready" in status.split(","))
+        if ready >= expected_count:
+            return dict(node_states)
+        return None
+
+    ready_map = wait_for_process_condition(
+        ["kubectl", "get", "nodes", "--watch", "--no-headers"],
+        _on_node_line,
+        timeout_s,
+        env=k8s_env,
+        description=f"{expected_count} Ready Kubernetes nodes",
+    )
+    log.info("All %d/%d Kubernetes nodes Ready: %s", len(ready_map), expected_count, ready_map)
 
 
 def _wait_lb_backend_states(
@@ -76,25 +78,25 @@ def _wait_lb_backend_states(
     *,
     timeout_s: int = 60,
 ) -> dict:
-    deadline = time.monotonic() + timeout_s
-    last_status: dict = {}
-    while time.monotonic() < deadline:
-        try:
-            r = requests.get(f"http://127.0.0.1:{lb_port}/_lb/status", timeout=3)
-            if r.status_code == 200:
-                last_status = r.json()
-                backends = last_status.get("backends", {})
-                healthy_now = {ip for ip, st in backends.items() if st.get("healthy")}
-                unhealthy_now = {ip for ip, st in backends.items() if not st.get("healthy")}
-                if expected_healthy.issubset(healthy_now) and expected_unhealthy.issubset(unhealthy_now):
-                    return last_status
-        except (requests.RequestException, ValueError):
-            pass
-        time.sleep(1)
-    raise TimeoutError(
-        f"Timed out waiting for LB backend state healthy={expected_healthy}, "
-        f"unhealthy={expected_unhealthy}; last={last_status}"
-    )
+    def _matches(line: str) -> dict | None:
+        if not line.strip():
+            return None
+        status = json.loads(line)
+        backends = status.get("backends", {})
+        healthy_now = {ip for ip, st in backends.items() if st.get("healthy")}
+        unhealthy_now = {ip for ip, st in backends.items() if not st.get("healthy")}
+        if expected_healthy.issubset(healthy_now) and expected_unhealthy.issubset(unhealthy_now):
+            return status
+        return None
+
+    with requests.get(f"http://127.0.0.1:{lb_port}/_lb/events", stream=True, timeout=(5, timeout_s)) as resp:
+        resp.raise_for_status()
+        return wait_for_stream_condition(
+            resp.iter_lines(decode_unicode=True),
+            _matches,
+            timeout_s,
+            description=f"LB backend state healthy={expected_healthy}, unhealthy={expected_unhealthy}",
+        )
 
 
 @pytest.mark.rolling
@@ -214,14 +216,14 @@ def test_rolling_host_poweroff_procedure(
         # STEP 1: Establish Baseline Load and Health Metrics (rolling.md Step 1)
         # =========================================================================
         _wait_k8s_nodes_ready(k8s_env, expected_count=3, timeout_s=120)
-        etcd_baseline = wait_for_etcd_quorum_and_stability(proxmox_harness, all_ips, ssh_user=ssh_user)
+        etcd_baseline = wait_for_etcd_quorum_and_stability(proxmox_harness, all_ips, ssh_user=ssh_user, k8s_env=k8s_env)
         assert etcd_baseline["healthy_count"] == 3
 
         lb_endpoint = f"http://127.0.0.1:{local_lb_port}/interval.v1.TimeIntervalService/GetInterval"
         load_tester = ContinuousLoadTester(lb_endpoint, concurrency=4, request_timeout_s=3.0, delay_ms=25)
         load_tester.start()
         load_tester.set_phase("step1_baseline", "3/3 nodes Ready, 3/3 etcd healthy, establishing baseline load")
-        time.sleep(15)
+        load_tester.wait_for_samples("step1_baseline", min_total=60, min_backends=3, timeout_s=60)
 
         step1_stats = summarize_samples(load_tester.phase_samples("step1_baseline"))
         log.info("Step 1 baseline stats: %s", step1_stats)
@@ -243,7 +245,7 @@ def test_rolling_host_poweroff_procedure(
             timeout_s=20,
         )
         load_tester.record_event("lb_marked_host1_unhealthy", f"{host1['ip']} marked DOWN by active health check")
-        time.sleep(20)
+        load_tester.wait_for_samples("step2_host1_off", min_ok=100, min_backends=1, timeout_s=60)
 
         step2_stats = summarize_samples(load_tester.phase_samples("step2_host1_off"))
         log.info("Step 2 (Host 1 off) stats: %s", step2_stats)
@@ -263,11 +265,11 @@ def test_rolling_host_poweroff_procedure(
         proxmox_harness.power_on_vm(int(host1["vm_id"]))
 
         _wait_k8s_nodes_ready(k8s_env, expected_count=3, timeout_s=300)
-        etcd_restored = wait_for_etcd_quorum_and_stability(proxmox_harness, all_ips, ssh_user=ssh_user)
+        etcd_restored = wait_for_etcd_quorum_and_stability(proxmox_harness, all_ips, ssh_user=ssh_user, k8s_env=k8s_env)
         assert etcd_restored["healthy_count"] == 3
         _wait_lb_backend_states(local_lb_port, set(all_ips), set(), timeout_s=120)
         load_tester.record_event("host1_fully_restored", "3/3 nodes Ready, 3/3 etcd stable, 3/3 LB backends UP")
-        time.sleep(10)
+        load_tester.wait_for_samples("step3_host1_restore", min_ok=40, min_backends=3, timeout_s=60)
 
         # =========================================================================
         # STEP 4: Power Off Host 2 (+ Host 1) -> Single Surviving Host Serving & etcd Quorum Loss (rolling.md Step 4)
@@ -286,7 +288,9 @@ def test_rolling_host_poweroff_procedure(
             timeout_s=25,
         )
         load_tester.record_event("lb_single_survivor_active", f"Only {survivor_ip} marked UP")
-        time.sleep(20)
+        load_tester.wait_for_samples(
+            "step4_single_host_serving", min_ok=100, required_backends={survivor_ip}, timeout_s=60
+        )
 
         # Verify etcd at 1/3 has lost write quorum (control-plane write fails/times out)
         etcd_1of3 = query_etcd_member_health(proxmox_harness, all_ips, ssh_user=ssh_user)
@@ -331,7 +335,7 @@ def test_rolling_host_poweroff_procedure(
         proxmox_harness.power_on_vm(int(host2["vm_id"]))
 
         _wait_k8s_nodes_ready(k8s_env, expected_count=3, timeout_s=360)
-        etcd_final = wait_for_etcd_quorum_and_stability(proxmox_harness, all_ips, ssh_user=ssh_user)
+        etcd_final = wait_for_etcd_quorum_and_stability(proxmox_harness, all_ips, ssh_user=ssh_user, k8s_env=k8s_env)
         assert etcd_final["healthy_count"] == 3
         _wait_lb_backend_states(local_lb_port, set(all_ips), set(), timeout_s=120)
 
@@ -343,7 +347,7 @@ def test_rolling_host_poweroff_procedure(
         )
         _run(["kubectl", "-n", "mvc", "delete", "configmap", "quorum-restored-probe"], env=k8s_env, timeout=30)
         load_tester.record_event("etcd_write_quorum_restored", "3/3 nodes Ready, 3/3 etcd healthy, write probe OK")
-        time.sleep(10)
+        load_tester.wait_for_samples("step5_full_restore", min_ok=40, min_backends=3, timeout_s=60)
 
         # Stop load test and audit failure window
         load_tester.stop()
