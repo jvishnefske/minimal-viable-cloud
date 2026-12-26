@@ -1,9 +1,9 @@
 variable "os_variant" {
   type        = string
-  description = "Immutable OS implementation to provision: 'fedora-coreos' or 'ubuntu-core' (future: 'nixos')."
+  description = "Immutable OS implementation to provision: 'fedora-coreos', 'fedora-coreos-ha', 'ubuntu-core', or 'nixos'."
   validation {
-    condition     = contains(["fedora-coreos", "ubuntu-core"], var.os_variant)
-    error_message = "os_variant must be one of: fedora-coreos, ubuntu-core."
+    condition     = contains(["fedora-coreos", "fedora-coreos-ha", "ubuntu-core", "nixos"], var.os_variant)
+    error_message = "os_variant must be one of: fedora-coreos, fedora-coreos-ha, ubuntu-core, nixos."
   }
 }
 
@@ -51,6 +51,12 @@ variable "ceph_storage_id" {
   type        = string
   default     = "vm-pool"
   description = "Proxmox Ceph RBD storage pool ID for VM disks."
+}
+
+variable "template_vm_id" {
+  type        = number
+  default     = 901
+  description = "Proxmox Ceph RBD template VM ID cloned via Copy-on-Write (`clone { full = false }`)."
 }
 
 variable "vm_id" {
@@ -115,4 +121,22 @@ variable "snap_install_order" {
 variable "work_dir" {
   type        = string
   description = "Per-run writable scratch directory outside the source tree for generated artifacts (e.g. cidata ISO)."
+}
+
+variable "ha_nodes" {
+  type = list(object({
+    vm_id = number
+    name  = string
+    ip    = string
+    mac   = string
+  }))
+  default     = []
+  description = "3-node HA node specifications used when os_variant = 'fedora-coreos-ha'."
+}
+
+variable "cluster_token" {
+  type        = string
+  default     = "mvc-ha-airgap-cluster-token"
+  sensitive   = true
+  description = "Shared k3s embedded-etcd HA join token."
 }

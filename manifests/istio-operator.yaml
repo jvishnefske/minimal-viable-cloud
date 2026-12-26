@@ -6,6 +6,8 @@ metadata:
 spec:
   profile: minimal
   meshConfig:
+    accessLogFile: /dev/stdout
+    accessLogEncoding: JSON
     enableTracing: true
     defaultConfig:
       tracing: {}

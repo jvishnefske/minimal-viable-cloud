@@ -259,3 +259,51 @@ def capture_grafana_trace_screenshot(grafana_port: int, trace_id: str, distro: s
     log.info("Saved Grafana OTel span screenshot: %s (%d bytes)", screenshot_path, size_bytes)
     assert size_bytes > 20_000, f"Grafana screenshot unexpectedly small ({size_bytes} bytes)"
     return screenshot_path
+
+
+def wait_for_istio_metrics(grafana_port: int, timeout_s: float = 180) -> None:
+    """Block until Prometheus (queried through Grafana's datasource proxy) has Istio request metrics for the app."""
+    url = f"http://127.0.0.1:{grafana_port}/api/datasources/proxy/uid/prometheus/api/v1/query"
+    query = 'sum(istio_requests_total{reporter="destination",destination_workload=~"time-.*"})'
+    deadline = time.monotonic() + timeout_s
+    last = "no response"
+    while time.monotonic() < deadline:
+        try:
+            r = requests.get(url, params={"query": query}, timeout=5)
+            result = r.json().get("data", {}).get("result", []) if r.status_code == 200 else []
+            if result and float(result[0]["value"][1]) > 0:
+                return
+            last = f"HTTP {r.status_code} result={result}"
+        except (requests.RequestException, ValueError, KeyError) as exc:
+            last = str(exc)
+        time.sleep(3)
+    raise TimeoutError(f"Istio request metrics never appeared in Prometheus: {last}")
+
+
+def capture_grafana_dashboard_screenshot(grafana_port: int, distro: str) -> Path:
+    """Open the provisioned 'MVC Istio mesh' dashboard (Prometheus metrics) and save a PNG screenshot."""
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    screenshot_path = OUTPUT_DIR / f"grafana-dashboard-{distro}.png"
+    url = f"http://127.0.0.1:{grafana_port}/d/mvc-istio-mesh/mvc-istio-mesh?orgId=1&from=now-15m&to=now&kiosk"
+    chromium_bin = os.environ.get("CHROMIUM_EXECUTABLE") or shutil.which("chromium") or shutil.which("google-chrome")
+    if not chromium_bin:
+        raise RuntimeError("No Chromium executable found (expected CHROMIUM_EXECUTABLE or chromium in PATH)")
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            executable_path=chromium_bin,
+            headless=True,
+            args=["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
+        )
+        try:
+            page = browser.new_context(viewport={"width": 1600, "height": 1000}).new_page()
+            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            page.get_by_text("Request rate by destination").first.wait_for(timeout=60000)
+            page.get_by_text("p95 request duration").first.wait_for(timeout=30000)
+            page.wait_for_timeout(4000)  # let panels finish querying
+            page.screenshot(path=str(screenshot_path), full_page=True)
+        finally:
+            browser.close()
+    size_bytes = screenshot_path.stat().st_size
+    log.info("Saved Grafana dashboard screenshot: %s (%d bytes)", screenshot_path, size_bytes)
+    assert size_bytes > 20_000, f"Grafana dashboard screenshot unexpectedly small ({size_bytes} bytes)"
+    return screenshot_path

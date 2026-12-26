@@ -50,7 +50,9 @@ from harness.config import (  # noqa: E402
 from harness.images import (  # noqa: E402
     download_file,
     ensure_fedora_coreos_image,
+    ensure_nixos_image,
     ensure_pve_base_image,
+    ensure_qcow2_compressed,
     ensure_ssh_keypair,
     ensure_ubuntu_core_image,
 )
@@ -450,10 +452,13 @@ def main() -> int:
                 ssh_priv, ssh_pub = ensure_ssh_keypair(BUNDLE_SSH_DIR)
         else:
             ensure_pve_base_image(ssh_priv, ssh_pub, out_dir=BUNDLE_VM_DIR)
+    elif not skip_pve and bundle_pve.exists():
+        ensure_qcow2_compressed(bundle_pve)
 
-    # 3. Guest VM base images (Fedora CoreOS & Ubuntu Core 24)
+    # 3. Guest VM base images (Fedora CoreOS, Ubuntu Core 26, and NixOS SquashFS)
     ensure_fedora_coreos_image(out_dir=BUNDLE_VM_DIR)
     ensure_ubuntu_core_image(out_dir=BUNDLE_VM_DIR)
+    ensure_nixos_image(out_dir=BUNDLE_VM_DIR, rebuild="--rebuild-nixos" in sys.argv)
 
     # 4. Build our Connect RPC Go services OCI tarball directly into bundle
     svc_tar = BUNDLE_OCI_DIR / "mvc-time-services.tar"
@@ -505,8 +510,9 @@ def main() -> int:
         "remote_image_refs": all_remote_images,
         "vm_images": [
             "pve-base.qcow2",
-            "fedora-coreos-qemu.qcow2",
-            "ubuntu-core-26-amd64.qcow2",
+            "fedora-coreos.raw.zst",
+            "ubuntu-core-26.raw.zst",
+            "nixos-mvc.raw.zst",
         ],
         "registry_bin": "bin/registry",
         "terraform_plugins_dir": "terraform-plugins",

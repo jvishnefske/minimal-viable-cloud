@@ -1,34 +1,3 @@
-apiVersion: security.istio.io/v1
-kind: PeerAuthentication
-metadata:
-  name: mvc-strict-mtls
-  namespace: mvc
-spec:
-  mtls:
-    mode: STRICT
----
-apiVersion: telemetry.istio.io/v1
-kind: Telemetry
-metadata:
-  name: mvc-otel-tracing
-  namespace: mvc
-spec:
-  tracing:
-    - providers:
-        - name: otel-tempo
-      randomSamplingPercentage: 100.0
----
-apiVersion: networking.istio.io/v1
-kind: DestinationRule
-metadata:
-  name: tempo
-  namespace: mvc
-spec:
-  host: tempo.mvc.svc.cluster.local
-  trafficPolicy:
-    tls:
-      mode: DISABLE
----
 apiVersion: networking.istio.io/v1
 kind: DestinationRule
 metadata:

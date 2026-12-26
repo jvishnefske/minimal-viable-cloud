@@ -13,7 +13,7 @@ The IaC has zero pytest dependencies and uses a pluggable OS module design:
   - `vm_id`, `vm_ip`, `ssh_user`, `kubectl_cmd`, `kubeconfig_cmd`, `k8s_api_port`, `config_sha256`, `k8s_ready_id`
   - Adding a future `modules/nixos` module exposing these exact outputs replaces CoreOS without touching the Kubernetes/Istio/Flux layers.
 - **OS-agnostic Platform layer**: [iac/terraform/modules/k8s_platform/main.tf](iac/terraform/modules/k8s_platform/main.tf) installs **Istio** (`enable_istio = true`, with `STRICT` mTLS and OTel tracing to Tempo) and minimal **Flux CD** (`source-controller`, `kustomize-controller`) offline, applying CRDs first and waiting for `Established` before remaining resources.
-- **Gitless GitOps**: [iac/gitops/flux-ocirepo.yaml.tftpl](iac/gitops/flux-ocirepo.yaml.tftpl) uses Flux `OCIRepository` + `Kustomization` backed by an airgapped CNCF OCI Distribution v2 registry (`10.20.0.1:5000`, no Git server or repo required).
+- **Gitless GitOps**: [iac/gitops/flux-infra.yaml.tftpl](iac/gitops/flux-infra.yaml.tftpl) (platform: Istio logging/metrics/tracing, Tempo/OTel, Prometheus, Grafana) and [flux-app.yaml.tftpl](iac/gitops/flux-app.yaml.tftpl) (test service, `dependsOn` infra) each use a Flux `OCIRepository` + `Kustomization` backed by an airgapped CNCF OCI Distribution v2 registry (`10.20.0.1:5000`, no Git server or repo required).
 
 ### 2. Single-Folder Airgap Bundle (`airgap-bundle/`)
 Populate once while online:

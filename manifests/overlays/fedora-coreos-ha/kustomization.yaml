@@ -1,0 +1,60 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../fedora-coreos
+  - istio-gateway.yaml
+  - pdbs.yaml
+patches:
+  - path: ha-resilience.yaml
+  - target:
+      kind: Deployment
+      name: time-server
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: time-server
+        namespace: mvc
+      spec:
+        replicas: 3
+        strategy:
+          type: RollingUpdate
+          rollingUpdate:
+            maxUnavailable: 0
+            maxSurge: 1
+        template:
+          spec:
+            terminationGracePeriodSeconds: 10
+            affinity:
+              podAntiAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  - labelSelector:
+                      matchLabels:
+                        app: time-server
+                    topologyKey: kubernetes.io/hostname
+  - target:
+      kind: Deployment
+      name: time-interval-server
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: time-interval-server
+        namespace: mvc
+      spec:
+        replicas: 3
+        strategy:
+          type: RollingUpdate
+          rollingUpdate:
+            maxUnavailable: 0
+            maxSurge: 1
+        template:
+          spec:
+            terminationGracePeriodSeconds: 10
+            affinity:
+              podAntiAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  - labelSelector:
+                      matchLabels:
+                        app: time-interval-server
+                    topologyKey: kubernetes.io/hostname

@@ -39,6 +39,7 @@ OCI_REGISTRY_IMAGE = "docker.io/library/registry:2.8.3"
 APP_OCI_IMAGES = [
     "docker.io/grafana/tempo:2.6.1",
     "docker.io/grafana/grafana:11.3.0",
+    "docker.io/prom/prometheus:v2.55.1",
 ]
 
 PVE_HOSTNAME = "pve-node"
@@ -48,6 +49,7 @@ PVE_BRIDGE_IP = "10.20.0.1"
 PVE_SUBNET = "10.20.0.0/24"
 PVE_GIT_PORT = 8090
 PVE_OCI_REGISTRY_PORT = 5000
+PVE_HA_LB_PORT = 8088
 
 CEPH_POOL_NAME = "vm-pool"
 CEPH_STORAGE_ID = "vm-pool"
@@ -61,6 +63,7 @@ PVE_CPUS = int(os.environ.get("MVC_PVE_CPUS", "8"))
 GUEST_FEDORA = {
     "distro": "fedora-coreos",
     "vmid": 201,
+    "template_vmid": 901,
     "name": "fcos-node",
     "mac": "52:54:00:12:34:10",
     "ip": "10.20.0.10",
@@ -73,6 +76,7 @@ GUEST_FEDORA = {
 GUEST_UBUNTU_CORE = {
     "distro": "ubuntu-core",
     "vmid": 202,
+    "template_vmid": 902,
     "name": "ucore-node",
     "mac": "52:54:00:12:34:20",
     "ip": "10.20.0.20",
@@ -80,4 +84,31 @@ GUEST_UBUNTU_CORE = {
     "ram_mb": 4608,
     "cpus": 4,
     "k8s_api_port": 16443,
+}
+
+GUEST_NIXOS = {
+    "distro": "nixos",
+    "vmid": 203,
+    "template_vmid": 903,
+    "name": "nixos-node",
+    "mac": "52:54:00:12:34:30",
+    "ip": "10.20.0.30",
+    "user": "nixos",
+    "ram_mb": 4608,
+    "cpus": 4,
+    "k8s_api_port": 6443,
+}
+
+GUEST_FEDORA_HA = {
+    "distro": "fedora-coreos-ha",
+    "template_vmid": 901,
+    "user": "core",
+    "ram_mb": 3584,
+    "cpus": 2,
+    "k8s_api_port": 6443,
+    "nodes": [
+        {"vm_id": 211, "name": "fcos-ha-1", "ip": "10.20.0.11", "mac": "52:54:00:12:34:11"},
+        {"vm_id": 212, "name": "fcos-ha-2", "ip": "10.20.0.12", "mac": "52:54:00:12:34:12"},
+        {"vm_id": 213, "name": "fcos-ha-3", "ip": "10.20.0.13", "mac": "52:54:00:12:34:13"},
+    ],
 }

@@ -34,6 +34,7 @@ from harness.config import (
     PVE_BRIDGE_IP,
     PVE_FQDN,
     PVE_HOSTNAME,
+    REPO_ROOT,
     UBUNTU_CORE_URL,
 )
 
@@ -58,8 +59,9 @@ def load_airgap_manifest() -> dict[str, Any]:
 
     required_paths = [
         BUNDLE_VM_DIR / "pve-base.qcow2",
-        BUNDLE_VM_DIR / "fedora-coreos-qemu.qcow2",
-        BUNDLE_VM_DIR / "ubuntu-core-26-amd64.qcow2",
+        BUNDLE_VM_DIR / "fedora-coreos.raw.zst",
+        BUNDLE_VM_DIR / "ubuntu-core-26.raw.zst",
+        BUNDLE_VM_DIR / "nixos-mvc.raw.zst",
         BUNDLE_K3S_DIR / "k3s",
         BUNDLE_K3S_DIR / "k3s-install.sh",
         BUNDLE_K3S_DIR / "k3s-airgap-images-amd64.tar.zst",
@@ -133,11 +135,98 @@ def ensure_debian_cloud_image(out_dir: Path | None = None) -> Path:
     return download_file(DEBIAN_CLOUD_URL, target)
 
 
+def ensure_qcow2_compressed(path: Path, *, compression_type: str = "zstd") -> Path:
+    """Keep a qcow2 image compressed (zstd by default) to minimize disk space and transfer time.
+
+    The image remains compressed on disk and over SSH transfers into Proxmox; `pve-base.qcow2`
+    is never decompressed because QEMU boots CoW session overlays directly on top of it.
+    """
+    info = subprocess.run(
+        ["qemu-img", "info", "--output=json", str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    meta = json.loads(info.stdout)
+    cur_type = meta.get("format-specific", {}).get("data", {}).get("compression-type")
+    if cur_type == compression_type:
+        return path
+
+    before_bytes = path.stat().st_size
+    tmp = path.with_suffix(".qcow2.zstd.part")
+    if tmp.exists():
+        tmp.unlink()
+    log.info("Compressing %s (%.0f MiB) with qcow2 %s...", path.name, before_bytes / (1024 * 1024), compression_type)
+    subprocess.run(
+        [
+            "qemu-img",
+            "convert",
+            "-f",
+            "qcow2",
+            "-O",
+            "qcow2",
+            "-c",
+            "-o",
+            f"compression_type={compression_type}",
+            str(path),
+            str(tmp),
+        ],
+        check=True,
+    )
+    after_bytes = tmp.stat().st_size
+    if after_bytes <= int(before_bytes * 1.02):
+        tmp.rename(path)
+        saved_pct = (1.0 - after_bytes / before_bytes) * 100.0 if before_bytes else 0.0
+        log.info(
+            "Compressed %s: %.0f MiB -> %.0f MiB (%.1f%% smaller)",
+            path.name,
+            before_bytes / (1024 * 1024),
+            after_bytes / (1024 * 1024),
+            saved_pct,
+        )
+    else:
+        tmp.unlink()
+        log.info(
+            "Kept %s as-is (%.0f MiB; %s recompression produced %.0f MiB)",
+            path.name,
+            before_bytes / (1024 * 1024),
+            compression_type,
+            after_bytes / (1024 * 1024),
+        )
+    return path
+
+
+def _qcow2_to_raw_zst(src_qcow2: Path, dest_zst: Path) -> Path:
+    """Convert a qcow2 image once into a zstd-compressed raw image for direct `rbd import -` streaming."""
+    dest_zst.parent.mkdir(parents=True, exist_ok=True)
+    raw_tmp = dest_zst.with_suffix(".raw.part")
+    zst_tmp = dest_zst.with_suffix(".zst.part")
+    try:
+        subprocess.run(["qemu-img", "convert", "-f", "qcow2", "-O", "raw", str(src_qcow2), str(raw_tmp)], check=True)
+        subprocess.run(["zstd", "-T0", "-q", "-f", str(raw_tmp), "-o", str(zst_tmp)], check=True)
+        zst_tmp.rename(dest_zst)
+    finally:
+        for p in (raw_tmp, zst_tmp):
+            if p.exists():
+                p.unlink()
+    log.info("Prepared compressed raw image %s (%.0f MiB)", dest_zst.name, dest_zst.stat().st_size / (1024 * 1024))
+    return dest_zst
+
+
 def ensure_fedora_coreos_image(out_dir: Path | None = None) -> Path:
     target_dir = out_dir or BUNDLE_VM_DIR
-    dest = target_dir / "fedora-coreos-qemu.qcow2"
+    dest = target_dir / "fedora-coreos.raw.zst"
+    legacy_qcow2 = target_dir / "fedora-coreos-qemu.qcow2"
     if dest.exists() and dest.stat().st_size > 0:
         log.info("Using cached Fedora CoreOS image %s", dest)
+        if legacy_qcow2.exists():
+            legacy_qcow2.unlink()
+        return dest
+
+    if legacy_qcow2.exists() and legacy_qcow2.stat().st_size > 0:
+        log.info("Converting cached %s -> %s for direct Ceph RBD streaming...", legacy_qcow2.name, dest.name)
+        _qcow2_to_raw_zst(legacy_qcow2, dest)
+        legacy_qcow2.unlink()
         return dest
 
     log.info("Resolving latest Fedora CoreOS stable QEMU image...")
@@ -147,21 +236,71 @@ def ensure_fedora_coreos_image(out_dir: Path | None = None) -> Path:
     url = data["architectures"]["x86_64"]["artifacts"]["qemu"]["formats"]["qcow2.xz"]["disk"]["location"]
     xz_path = download_file(url, CACHE_DIR / "fedora-coreos-qemu.qcow2.xz")
 
-    tmp = dest.with_suffix(".qcow2.part")
-    log.info("Decompressing %s -> %s", xz_path.name, dest)
-    with tmp.open("wb") as out_f:
-        subprocess.run(["xz", "-dc", str(xz_path)], stdout=out_f, check=True)
-    tmp.rename(dest)
+    qcow_tmp = dest.with_suffix(".qcow2.part")
+    try:
+        log.info("Decompressing %s -> %s", xz_path.name, dest.name)
+        with qcow_tmp.open("wb") as out_f:
+            subprocess.run(["xz", "-dc", str(xz_path)], stdout=out_f, check=True)
+        _qcow2_to_raw_zst(qcow_tmp, dest)
+    finally:
+        if qcow_tmp.exists():
+            qcow_tmp.unlink()
     return dest
 
 
 def ensure_ubuntu_core_image(out_dir: Path | None = None) -> Path:
     target_dir = out_dir or BUNDLE_VM_DIR
-    dest = target_dir / "ubuntu-core-26-amd64.qcow2"
+    dest = target_dir / "ubuntu-core-26.raw.zst"
+    legacy_qcow2 = target_dir / "ubuntu-core-26-amd64.qcow2"
     if dest.exists() and dest.stat().st_size > 0:
         log.info("Using cached Ubuntu Core 26 image %s", dest)
+        if legacy_qcow2.exists():
+            legacy_qcow2.unlink()
         return dest
-    return download_file(UBUNTU_CORE_URL, dest)
+
+    if legacy_qcow2.exists() and legacy_qcow2.stat().st_size > 0:
+        log.info("Converting cached %s -> %s for direct Ceph RBD streaming...", legacy_qcow2.name, dest.name)
+        _qcow2_to_raw_zst(legacy_qcow2, dest)
+        legacy_qcow2.unlink()
+        return dest
+
+    qcow_tmp = download_file(UBUNTU_CORE_URL, CACHE_DIR / "ubuntu-core-26-amd64.qcow2")
+    _qcow2_to_raw_zst(qcow_tmp, dest)
+    return dest
+
+
+def ensure_nixos_image(out_dir: Path | None = None, *, rebuild: bool = False) -> Path:
+    """Build the immutable SquashFS NixOS k3s raw.zst image via `nix build .#nixos-mvc-raw-zst`."""
+    target_dir = out_dir or BUNDLE_VM_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest = target_dir / "nixos-mvc.raw.zst"
+    legacy_qcow2 = target_dir / "nixos-mvc.qcow2"
+    if dest.exists() and dest.stat().st_size > 0 and not rebuild:
+        log.info("Using cached NixOS SquashFS image %s", dest)
+        if legacy_qcow2.exists():
+            legacy_qcow2.unlink()
+        return dest
+
+    log.info("Building NixOS SquashFS k3s image via `nix build .#nixos-mvc-raw-zst`...")
+    res = subprocess.run(
+        ["nix", "build", ".#nixos-mvc-raw-zst", "--no-link", "--print-out-paths"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out_dir_nix = Path(res.stdout.strip().splitlines()[-1])
+    zst_files = sorted(out_dir_nix.glob("*.raw.zst"))
+    if not zst_files:
+        raise FileNotFoundError(f"Expected *.raw.zst inside {out_dir_nix}")
+    tmp = dest.with_suffix(".zst.part")
+    shutil.copy2(zst_files[0], tmp)
+    os.chmod(tmp, 0o644)
+    tmp.rename(dest)
+    if legacy_qcow2.exists():
+        legacy_qcow2.unlink()
+    log.info("Staged NixOS SquashFS image -> %s (%d MiB)", dest, dest.stat().st_size // (1024 * 1024))
+    return dest
 
 
 def create_nocloud_iso(
@@ -254,7 +393,7 @@ def ensure_pve_base_image(
     marker = target_dir / "pve-base.v1.ready"
     if base_qcow2.exists() and marker.exists():
         log.info("Using cached Proxmox VE base image %s", base_qcow2)
-        return base_qcow2
+        return ensure_qcow2_compressed(base_qcow2)
 
     debian_img = ensure_debian_cloud_image()
     build_qcow2 = target_dir / "pve-base.building.qcow2"
@@ -425,6 +564,7 @@ def ensure_pve_base_image(
 
             mkdir -p /var/lib/vz/snippets /var/lib/vz/template/iso /srv/git /srv/airgap
             apt-get clean
+            fstrim -av || true
             sync
             """
         )
@@ -443,6 +583,7 @@ def ensure_pve_base_image(
             proc.kill()
         raise
 
+    ensure_qcow2_compressed(build_qcow2)
     build_qcow2.rename(base_qcow2)
     marker.write_text("v1\n", encoding="utf-8")
     log.info("Baked Proxmox VE + Ceph base image: %s", base_qcow2)
