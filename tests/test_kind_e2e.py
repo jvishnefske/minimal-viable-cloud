@@ -24,6 +24,7 @@ from harness.config import MANIFESTS_DIR
 from harness.images import pick_free_port
 from harness.kind_ci import (
     MESH_APPS,
+    assert_istio_version_synced,
     assert_mesh_pods_injected_2_of_2,
     assert_proxies_synced,
     render_ghcr_flux_manifests,
@@ -234,8 +235,10 @@ def test_kind_flux_istio_observability_e2e(tmp_path: Path) -> None:
     ).strip()
     assert mtls_mode == "STRICT"
 
-    # 2. Live istioctl validation (fail on any Warning or Error)
-    _run(["istioctl", "verify-install", "-f", str(MANIFESTS_DIR / "istio-operator.yaml")], timeout=120)
+    # 2. Live istioctl validation (fail on any Warning or Error; install ran with --verify)
+    version_json = _run(["istioctl", "version", "-o", "json"], timeout=60)
+    istio_ver = assert_istio_version_synced(version_json, namespace="mvc", expected_apps=MESH_APPS)
+    log.info("istioctl version verified control plane + data plane at %s", istio_ver)
     _run(["istioctl", "analyze", "-A", "--failure-threshold", "Warning"], timeout=60)
     proxy_table = _run(["istioctl", "proxy-status"], timeout=30)
     log.info("istioctl proxy-status:\n%s", proxy_table)

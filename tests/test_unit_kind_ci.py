@@ -10,6 +10,7 @@ import yaml
 
 from harness.config import APP_OCI_IMAGES, MANIFESTS_DIR
 from harness.kind_ci import (
+    assert_istio_version_synced,
     assert_mesh_pods_injected_2_of_2,
     assert_proxies_synced,
     extract_mesh_config_yaml,
@@ -200,6 +201,31 @@ def test_parse_and_assert_proxies_synced() -> None:
     )
     with pytest.raises(AssertionError, match="STALE"):
         assert_proxies_synced(stale)
+
+
+def test_assert_istio_version_synced() -> None:
+    good = json.dumps(
+        {
+            "clientVersion": {"version": "1.31.3"},
+            "meshVersion": [{"Component": "pilot", "Info": {"version": "1.31.3"}}],
+            "dataPlaneVersion": [
+                {"ID": "time-server-abc.mvc", "IstioVersion": "1.31.3"},
+                {"ID": "time-interval-server-def.mvc", "IstioVersion": "1.31.3"},
+                {"ID": "time-interval-client-ghi.mvc", "IstioVersion": "1.31.3"},
+            ],
+        }
+    )
+    assert assert_istio_version_synced(good) == "1.31.3"
+
+    skewed = json.dumps(
+        {
+            "clientVersion": {"version": "1.31.3"},
+            "meshVersion": [{"Component": "pilot", "Info": {"version": "1.31.2"}}],
+            "dataPlaneVersion": [],
+        }
+    )
+    with pytest.raises(AssertionError, match="Control-plane version mismatch"):
+        assert_istio_version_synced(skewed)
 
 
 def test_infra_workloads_use_sidecar_inject_label_and_ha_outlier_detection_valid() -> None:

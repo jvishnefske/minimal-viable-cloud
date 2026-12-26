@@ -200,6 +200,38 @@ def parse_proxy_status_json(raw: str) -> dict[str, dict[str, str]]:
     return proxies
 
 
+def assert_istio_version_synced(
+    raw_json: str,
+    *,
+    namespace: str = "mvc",
+    expected_apps: tuple[str, ...] = MESH_APPS,
+) -> str:
+    """Assert control plane and expected data-plane proxies match the istioctl client version."""
+    payload = json.loads(raw_json)
+    client_ver = str((payload.get("clientVersion") or {}).get("version", "")).strip()
+    assert client_ver, f"Missing clientVersion.version in istioctl version output: {raw_json!r}"
+
+    mesh_entries = payload.get("meshVersion") or []
+    assert mesh_entries, f"No control-plane components reported by istioctl version: {raw_json!r}"
+    for entry in mesh_entries:
+        comp_ver = str((entry.get("Info") or {}).get("version", "")).strip()
+        assert comp_ver == client_ver, f"Control-plane version mismatch: {entry} != {client_ver}"
+
+    dp_entries = payload.get("dataPlaneVersion") or []
+    dp_by_id = {
+        str(entry.get("ID", "")): str(entry.get("IstioVersion", "")).strip()
+        for entry in dp_entries
+        if isinstance(entry, dict) and entry.get("ID")
+    }
+    suffix = f".{namespace}"
+    for app in expected_apps:
+        matches = [pid for pid in dp_by_id if pid.startswith(f"{app}-") and pid.endswith(suffix)]
+        assert matches, f"Missing dataPlaneVersion entry for {app} in {namespace}; found={sorted(dp_by_id)}"
+        for pid in matches:
+            assert dp_by_id[pid] == client_ver, f"Data-plane version mismatch on {pid}: {dp_by_id[pid]} != {client_ver}"
+    return client_ver
+
+
 def assert_proxies_synced(
     raw_json: str,
     *,
