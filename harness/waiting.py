@@ -10,7 +10,6 @@ from __future__ import annotations
 import collections
 import ctypes
 import errno
-import io
 import os
 import re
 import selectors
@@ -61,13 +60,26 @@ def _stream_fileno(stream: Any) -> int | None:
         return None
     try:
         fd = fn()
-    except (OSError, io.UnsupportedOperation, ValueError):
+    except (OSError, ValueError):
         return None
     return fd if isinstance(fd, int) and fd >= 0 else None
 
 
 def _compile_pattern(pattern: str | re.Pattern[str]) -> re.Pattern[str]:
     return re.compile(pattern) if isinstance(pattern, str) else pattern
+
+
+def _read_chunk_before_deadline(
+    sel: selectors.DefaultSelector,
+    fd: int,
+    deadline: float,
+    clock: Callable[[], float],
+) -> bytes | None:
+    remaining = deadline - clock()
+    if remaining <= 0 or not sel.select(timeout=remaining):
+        return None
+    chunk = os.read(fd, 4096)
+    return chunk or None
 
 
 def _read_lines_selectable(
@@ -84,18 +96,8 @@ def _read_lines_selectable(
             while b"\n" in buf:
                 raw_line, buf = buf.split(b"\n", 1)
                 yield raw_line.decode("utf-8", errors="replace")
-            remaining = deadline - clock()
-            if remaining <= 0:
-                if buf:
-                    yield buf.decode("utf-8", errors="replace")
-                return
-            ready = sel.select(timeout=remaining)
-            if not ready:
-                if buf:
-                    yield buf.decode("utf-8", errors="replace")
-                return
-            chunk = os.read(fd, 4096)
-            if not chunk:
+            chunk = _read_chunk_before_deadline(sel, fd, deadline, clock)
+            if chunk is None:
                 if buf:
                     yield buf.decode("utf-8", errors="replace")
                 return
@@ -241,10 +243,11 @@ def drain_stream_async(stream: IO[bytes] | IO[str] | None) -> threading.Thread |
 
     def _drain() -> None:
         try:
-            while stream.read(4096):
-                pass
+            while True:
+                if not stream.read(4096):
+                    break
         except (OSError, ValueError):
-            pass
+            return
 
     thread = threading.Thread(target=_drain, daemon=True)
     thread.start()
@@ -372,6 +375,50 @@ class _InotifyWatcher:
         self.close()
 
 
+class _FileLogScanner:
+    """Incrementally scans newly appended bytes of a growing log file against a regex."""
+
+    def __init__(self, path: Path, compiled: re.Pattern[str], start_offset: int) -> None:
+        self.path = path
+        self.compiled = compiled
+        self.offset = max(0, start_offset)
+        self.carry = ""
+        self.tail: collections.deque[str] = collections.deque(maxlen=10)
+
+    def _read_new_chunk(self) -> bytes:
+        if not self.path.exists():
+            return b""
+        with self.path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            if f.tell() < self.offset:
+                self.offset = 0
+                self.carry = ""
+            f.seek(self.offset)
+            chunk = f.read()
+            self.offset = f.tell()
+            return chunk
+
+    def scan(self) -> re.Match[str] | None:
+        chunk = self._read_new_chunk()
+        if not chunk:
+            return None
+        text = self.carry + chunk.decode("utf-8", errors="replace")
+        self.carry = ""
+        for raw_line in text.splitlines(keepends=True):
+            if not raw_line.endswith(("\n", "\r")):
+                self.carry = raw_line
+                match = self.compiled.search(raw_line)
+                if match is not None:
+                    return match
+                continue
+            clean = raw_line.rstrip("\r\n")
+            self.tail.append(clean)
+            match = self.compiled.search(clean)
+            if match is not None:
+                return match
+        return None
+
+
 def wait_for_file_log(
     path: Path,
     pattern: str | re.Pattern[str],
@@ -388,42 +435,7 @@ def wait_for_file_log(
     """
     compiled = _compile_pattern(pattern)
     deadline = clock() + timeout_s
-    offset = max(0, start_offset)
-    carry = ""
-    tail: collections.deque[str] = collections.deque(maxlen=10)
-
-    def scan_new_bytes() -> re.Match[str] | None:
-        nonlocal offset, carry
-        if not path.exists():
-            return None
-        with path.open("rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            if size < offset:
-                offset = 0
-                carry = ""
-            f.seek(offset)
-            chunk = f.read()
-            offset = f.tell()
-        if not chunk:
-            return None
-        text = carry + chunk.decode("utf-8", errors="replace")
-        lines = text.splitlines(keepends=True)
-        carry = ""
-        for raw_line in lines:
-            if not raw_line.endswith(("\n", "\r")):
-                carry = raw_line
-                # Also match prompts written without a trailing newline (e.g. `pve-node login: `).
-                m = compiled.search(raw_line)
-                if m is not None:
-                    return m
-                continue
-            clean = raw_line.rstrip("\r\n")
-            tail.append(clean)
-            m = compiled.search(clean)
-            if m is not None:
-                return m
-        return None
+    scanner = _FileLogScanner(path, compiled, start_offset)
 
     with _InotifyWatcher() as watcher:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -436,7 +448,7 @@ def wait_for_file_log(
             if path.exists() and not file_watched:
                 watcher.add_watch(path, _IN_MODIFY | _IN_ATTRIB | _IN_CLOSE_WRITE)
                 file_watched = True
-            match = scan_new_bytes()
+            match = scanner.scan()
             if match is not None:
                 return match
             remaining = deadline - clock()
@@ -444,7 +456,7 @@ def wait_for_file_log(
                 break
             watcher.wait_event(remaining)
 
-    recent = "\n".join(tail)
+    recent = "\n".join(scanner.tail)
     raise TimeoutError(
         f"Timed out waiting for pattern {compiled.pattern!r} in {path} within {timeout_s}s; recent lines:\n{recent}"
     )

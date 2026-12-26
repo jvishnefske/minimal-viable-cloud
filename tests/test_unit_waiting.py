@@ -29,7 +29,8 @@ from harness.waiting import (
 def _load_wait_guest_ssh():
     path = REPO_ROOT / "iac" / "terraform" / "scripts" / "wait_guest_ssh.py"
     spec = importlib.util.spec_from_file_location("wait_guest_ssh", path)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -78,16 +79,18 @@ def test_wait_for_log_in_memory_stream_and_fake_clock() -> None:
 @pytest.mark.unit
 def test_wait_for_log_timeout_on_eof_and_deadline() -> None:
     clock = _FakeClock(50.0)
+    eof_stream = io.StringIO("line1\nline2\n")
     with pytest.raises(TimeoutError, match="recent output"):
-        wait_for_log(io.StringIO("line1\nline2\n"), r"never-matches", 5.0, clock=clock)
+        wait_for_log(eof_stream, r"never-matches", 5.0, clock=clock)
 
     def advancing_stream():
         yield "first\n"
         clock.advance(10.0)
         yield "after-deadline\n"
 
+    slow_stream = advancing_stream()
     with pytest.raises(TimeoutError, match="never-matches"):
-        wait_for_log(advancing_stream(), r"never-matches", 5.0, clock=clock)
+        wait_for_log(slow_stream, r"never-matches", 5.0, clock=clock)
 
 
 @pytest.mark.unit
@@ -251,4 +254,17 @@ def test_wait_guest_ssh_event_matching_and_stream() -> None:
         mod.wait_for_guest_ssh_stream(["SERIAL:Started OpenSSH"], "10.20.0.30", lambda: False, 5.0)
 
     # Generated remote Proxmox event-mux script must be valid Python
-    compile(mod._remote_event_mux_script(203, "10.20.0.30"), "remote_event_mux.py", "exec")
+    compile(mod._remote_event_mux_script(203), "remote_event_mux.py", "exec")
+
+    # Argument validation rejects injection payloads
+    for bad_host in ("-oProxyCommand=evil", "bad host"):
+        with pytest.raises(ValueError, match="Invalid Proxmox host"):
+            mod._validate_host(bad_host)
+    with pytest.raises(ValueError, match="Invalid SSH user"):
+        mod._validate_user("-oBad=1")
+    with pytest.raises(ValueError, match="Invalid TCP port"):
+        mod._validate_port(99999)
+    with pytest.raises(ValueError, match="Invalid Proxmox VM ID"):
+        mod._validate_vm_id(1)
+    with pytest.raises(ValueError, match="Invalid SSH key path"):
+        mod._validate_ssh_key("/nonexistent/key")
