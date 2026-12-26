@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import hashlib
 import logging
 import os
 import secrets
 import signal
 import socket
+import ssl
 import string
 import subprocess
 import textwrap
@@ -17,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 import requests
-import urllib3
 
 from harness.config import (
     AIRGAP_RESTRICT_NET,
@@ -41,7 +42,6 @@ from harness.config import (
 )
 from harness.images import ensure_ssh_keypair, load_airgap_manifest, pick_free_port
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 log = logging.getLogger(__name__)
 
 # Serves airgapped static artifacts (/airgap/* -> /srv/airgap/*) to nested VMs on vmbr0.
@@ -126,6 +126,24 @@ def _terminate_proc(proc: subprocess.Popen[Any] | None, *, timeout: int = 10) ->
         proc.wait(timeout=5)
 
 
+class _FingerprintAdapter(requests.adapters.HTTPAdapter):
+    """Verify the server certificate by SHA-256 fingerprint (PVE uses a per-VM self-signed cert)."""
+
+    def __init__(self, fingerprint: str) -> None:
+        self._fingerprint = fingerprint
+        super().__init__()
+
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        kwargs["assert_fingerprint"] = self._fingerprint
+        super().init_poolmanager(*args, **kwargs)
+
+    def cert_verify(self, conn: Any, url: str, verify: Any, cert: Any) -> None:
+        # Trust is established by the fingerprint pin, not by a CA chain (the PVE cert is self-signed).
+        conn.cert_reqs = "CERT_NONE"
+        conn.ca_certs = None
+        conn.ca_cert_dir = None
+
+
 class ProxmoxHarness:
     """Manages an airgapped nested-KVM Proxmox VE instance with Ceph storage."""
 
@@ -146,6 +164,17 @@ class ProxmoxHarness:
         self._port_forwards: list[subprocess.Popen[bytes]] = []
         self._uploaded_files: set[str] = set()
         atexit.register(self._atexit_cleanup)
+
+    def _pinned_session(self) -> requests.Session:
+        """HTTPS session pinned to the PVE node's self-signed cert (SHA-256 fingerprint taken on first contact)."""
+        if getattr(self, "_api_session", None) is None:
+            pem = ssl.get_server_certificate(("127.0.0.1", self.api_port))
+            fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+            adapter = _FingerprintAdapter(fingerprint)
+            session = requests.Session()
+            session.mount("https://", adapter)
+            self._api_session = session
+        return self._api_session
 
     @property
     def api_base(self) -> str:
@@ -420,10 +449,9 @@ class ProxmoxHarness:
         last_err: Exception | None = None
         while time.monotonic() < deadline:
             try:
-                resp = requests.post(
+                resp = self._pinned_session().post(
                     f"{self.api_base}/access/ticket",
                     data={"username": "root@pam", "password": saved_password},
-                    verify=False,
                     timeout=10,
                 )
                 resp.raise_for_status()
@@ -441,10 +469,9 @@ class ProxmoxHarness:
         raise RuntimeError(f"Failed to authenticate to Proxmox VE API: {last_err}")
 
     def api_get(self, path: str) -> Any:
-        resp = requests.get(
+        resp = self._pinned_session().get(
             f"{self.api_base}{path}",
             cookies={"PVEAuthCookie": self.api_ticket},
-            verify=False,
             timeout=15,
         )
         resp.raise_for_status()

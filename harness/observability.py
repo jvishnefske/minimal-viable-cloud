@@ -8,6 +8,7 @@ import os
 import shutil
 import time
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -261,13 +262,22 @@ def capture_grafana_trace_screenshot(grafana_port: int, trace_id: str, distro: s
     return screenshot_path
 
 
-def wait_for_istio_metrics(grafana_port: int, timeout_s: float = 180) -> None:
-    """Block until Prometheus (queried through Grafana's datasource proxy) has Istio request metrics for the app."""
+def wait_for_istio_metrics(
+    grafana_port: int,
+    generate_traffic: Callable[[], object] | None = None,
+    timeout_s: float = 240,
+) -> None:
+    """Block until the dashboard's rate() query returns data (Prometheus via Grafana's datasource proxy).
+
+    ``generate_traffic`` is called each poll so rate() over its 1m window sees successive increases.
+    """
     url = f"http://127.0.0.1:{grafana_port}/api/datasources/proxy/uid/prometheus/api/v1/query"
-    query = 'sum(istio_requests_total{reporter="destination",destination_workload=~"time-.*"})'
+    query = 'sum(rate(istio_requests_total{reporter="destination",destination_workload=~"time-.*"}[1m]))'
     deadline = time.monotonic() + timeout_s
     last = "no response"
     while time.monotonic() < deadline:
+        if generate_traffic is not None:
+            generate_traffic()
         try:
             r = requests.get(url, params={"query": query}, timeout=5)
             result = r.json().get("data", {}).get("result", []) if r.status_code == 200 else []
@@ -276,8 +286,8 @@ def wait_for_istio_metrics(grafana_port: int, timeout_s: float = 180) -> None:
             last = f"HTTP {r.status_code} result={result}"
         except (requests.RequestException, ValueError, KeyError) as exc:
             last = str(exc)
-        time.sleep(3)
-    raise TimeoutError(f"Istio request metrics never appeared in Prometheus: {last}")
+        time.sleep(5)
+    raise TimeoutError(f"Istio request rate never appeared in Prometheus: {last}")
 
 
 def capture_grafana_dashboard_screenshot(grafana_port: int, distro: str) -> Path:

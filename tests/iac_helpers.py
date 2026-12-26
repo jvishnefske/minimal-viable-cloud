@@ -344,7 +344,25 @@ def run_iac_e2e_test(
         assert trace_id == rpc_trace_id
         screenshot_path = capture_grafana_trace_screenshot(grafana_port, trace_id, distro)
         # 6. Istio metrics reach Prometheus and the provisioned Grafana dashboard renders them
-        wait_for_istio_metrics(grafana_port)
+        wait_for_istio_metrics(
+            grafana_port,
+            generate_traffic=lambda: _run(
+                [
+                    "kubectl",
+                    "-n",
+                    "mvc",
+                    "exec",
+                    "deployment/time-interval-client",
+                    "-c",
+                    "time-interval-client",
+                    "--",
+                    "/usr/local/bin/time-interval-client",
+                    "--once",
+                ],
+                env=k8s_env,
+                timeout=60,
+            ),
+        )
         dashboard_path = capture_grafana_dashboard_screenshot(grafana_port, distro)
         assert dashboard_path.exists()
         return trace_id, screenshot_path
