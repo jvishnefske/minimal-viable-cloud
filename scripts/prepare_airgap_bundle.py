@@ -439,6 +439,50 @@ def _prepare_bundle(bundle_dir: Path, *, skip_pve: bool, rebuild_nixos: bool) ->
     return all_remote_images
 
 
+USB_SUBDIRS = ("k3s", "manifests", "oci-images", "oci")
+
+
+def export_usb_bundle(bundle_dir: Path, usb_target: Path) -> Path:
+    """Copy the minimal USB airgap subset from `bundle_dir` to `usb_target` with a fresh SHA-256 manifest.
+
+    Excludes Proxmox VM images, MicroK8s snaps, Terraform providers, and SSH keys so the USB
+    airgap partition only holds k3s, manifests, container images, and optional OCI Flux artifacts.
+    """
+    dest = usb_target if usb_target.name == "airgap" else (usb_target / "airgap")
+    dest.mkdir(parents=True, exist_ok=True)
+    sha256_map: dict[str, str] = {}
+
+    for sub in USB_SUBDIRS:
+        src_sub = bundle_dir / sub
+        if not src_sub.is_dir():
+            continue
+        dst_sub = dest / sub
+        dst_sub.mkdir(parents=True, exist_ok=True)
+        for item in sorted(src_sub.rglob("*")):
+            if not item.is_file() or item.name.endswith(".part"):
+                continue
+            rel_in_sub = item.relative_to(src_sub)
+            target_file = dst_sub / rel_in_sub
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, target_file)
+            if sub == "k3s" and item.name in CHECKSUM_EXCLUDES:
+                continue
+            sha256_map[f"{sub}/{rel_in_sub.as_posix()}"] = _sha256_file(target_file)
+
+    k3s_ver = dest / "k3s" / "version.txt"
+    usb_manifest = {
+        "bundle_dir": str(dest),
+        "k3s": {"version": k3s_ver.read_text(encoding="utf-8").strip()} if k3s_ver.is_file() else {},
+        "oci_images": [p.name for p in _list_files(dest / "oci-images")],
+        "oci_artifacts": sorted(p.name for p in (dest / "oci").iterdir()) if (dest / "oci").is_dir() else [],
+        "sha256": sha256_map,
+    }
+    manifest_path = dest / "bundle-manifest.json"
+    manifest_path.write_text(json.dumps(usb_manifest, indent=2) + "\n", encoding="utf-8")
+    log.info("Exported USB airgap bundle (%d verified files) -> %s", len(sha256_map), dest)
+    return manifest_path
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     parser = argparse.ArgumentParser(description="Prepare the airgap bundle or regenerate its manifest.")
@@ -447,10 +491,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--manifest-only", action="store_true", help="Regenerate bundle-manifest.json from disk only")
     parser.add_argument("--bundle-dir", type=Path, default=None, help="Override bundle directory")
     parser.add_argument("--manifest-out", type=Path, default=None, help="Override manifest JSON output path")
+    parser.add_argument(
+        "--usb",
+        type=Path,
+        default=None,
+        help="Export only the USB-needed airgap subset + bundle-manifest.json to a mount point or directory",
+    )
     args = parser.parse_args(argv)
 
     cfg, _ = _harness()
     bundle_dir = args.bundle_dir or cfg.BUNDLE_DIR
+    if args.usb is not None:
+        export_usb_bundle(bundle_dir, args.usb)
+        return 0
     manifest_out = args.manifest_out or (bundle_dir / "bundle-manifest.json")
     refs = (
         discover_remote_image_refs(bundle_dir)

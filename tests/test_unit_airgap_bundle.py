@@ -209,3 +209,45 @@ def test_extract_tar_member_and_cached_prepare_steps(tmp_path: Path) -> None:
     cached_tar = oci_dir / "docker.io_prom_prometheus_v2.55.1.tar"
     _write(cached_tar, b"cached-prom")
     assert skopeo_pull_tar("docker.io/prom/prometheus:v2.55.1", oci_dir) == cached_tar
+
+
+@pytest.mark.unit
+def test_main_usb_export_copies_subset_and_writes_verifiable_manifest(tmp_path: Path) -> None:
+    from minimal_viable_cloud.usb_airgap import verify_bundle_manifest
+
+    bundle = tmp_path / "airgap-bundle"
+    _write(bundle / "k3s" / "version.txt", "v1.37.4+k3s1\n")
+    _write(bundle / "k3s" / "k3s", b"k3s-binary")
+    _write(bundle / "k3s" / "k3s-airgap-images-amd64.tar.zst", b"k3s-images")
+    _write(bundle / "manifests" / "flux-install.yaml", "kind: Namespace\n")
+    _write(bundle / "oci-images" / "mvc-time-services.tar", b"svc-tar")
+    _write(bundle / "oci-images" / "partial.tar.part", b"ignored")
+    _write(bundle / "oci" / "mvc-app" / "oci-layout", '{"imageLayoutVersion":"1.0.0"}\n')
+    _write(bundle / "oci" / "mvc-app" / "index.json", '{"schemaVersion":2,"manifests":[]}\n')
+    # Non-USB artifacts that must NOT be copied to the USB stick
+    _write(bundle / "vm-images" / "pve-base.qcow2", b"huge-vm")
+    _write(bundle / "snaps" / "microk8s.snap", b"huge-snap")
+    _write(bundle / "ssh" / "id_ed25519", b"private-key")
+    _write(bundle / "terraform-plugins" / "provider", b"tf")
+
+    usb_mount = tmp_path / "usb-mount"
+    rc = main(["--bundle-dir", str(bundle), "--usb", str(usb_mount)])
+    assert rc == 0
+
+    airgap_dest = usb_mount / "airgap"
+    assert (airgap_dest / "bundle-manifest.json").is_file()
+    assert (airgap_dest / "k3s" / "k3s").is_file()
+    assert (airgap_dest / "oci-images" / "mvc-time-services.tar").is_file()
+    assert not (airgap_dest / "oci-images" / "partial.tar.part").exists()
+    assert (airgap_dest / "oci" / "mvc-app" / "oci-layout").is_file()
+    assert not (airgap_dest / "vm-images").exists()
+    assert not (airgap_dest / "snaps").exists()
+    assert not (airgap_dest / "ssh").exists()
+    assert not (airgap_dest / "terraform-plugins").exists()
+
+    verified = verify_bundle_manifest(airgap_dest)
+    assert verified["k3s"] == {"version": "v1.37.4+k3s1"}
+    assert "k3s/k3s" in verified["sha256"]
+    assert "oci-images/mvc-time-services.tar" in verified["sha256"]
+    assert "oci/mvc-app/oci-layout" in verified["sha256"]
+    assert "k3s/version.txt" not in verified["sha256"]
