@@ -172,24 +172,31 @@ def _decode_json_stream(raw: str) -> list[dict[str, Any]]:
     return objs
 
 
+def _parse_proxy_resource(resource: Any) -> tuple[str, dict[str, str]] | None:
+    if not isinstance(resource, dict):
+        return None
+    proxy_id = str(resource.get("node", {}).get("id", ""))
+    if not proxy_id:
+        return None
+    statuses: dict[str, str] = {}
+    for cfg in resource.get("genericXdsConfigs") or []:
+        if not isinstance(cfg, dict):
+            continue
+        type_url = str(cfg.get("typeUrl", ""))
+        short = CORE_XDS_SHORT_TYPES.get(type_url, type_url.rsplit(".", 1)[-1])
+        statuses[short] = str(cfg.get("configStatus", "UNKNOWN"))
+    return proxy_id, statuses
+
+
 def parse_proxy_status_json(raw: str) -> dict[str, dict[str, str]]:
     """Parse `istioctl proxy-status -o json` into {proxy_id: {short_type: configStatus}}."""
     proxies: dict[str, dict[str, str]] = {}
     for response in _decode_json_stream(raw):
         for resource in response.get("resources") or []:
-            if not isinstance(resource, dict):
-                continue
-            proxy_id = str(resource.get("node", {}).get("id", ""))
-            if not proxy_id:
-                continue
-            statuses: dict[str, str] = {}
-            for cfg in resource.get("genericXdsConfigs") or []:
-                if not isinstance(cfg, dict):
-                    continue
-                type_url = str(cfg.get("typeUrl", ""))
-                short = CORE_XDS_SHORT_TYPES.get(type_url, type_url.rsplit(".", 1)[-1])
-                statuses[short] = str(cfg.get("configStatus", "UNKNOWN"))
-            proxies[proxy_id] = statuses
+            parsed = _parse_proxy_resource(resource)
+            if parsed is not None:
+                proxy_id, statuses = parsed
+                proxies[proxy_id] = statuses
     return proxies
 
 

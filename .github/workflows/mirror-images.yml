@@ -53,11 +53,13 @@ jobs:
           authfile="$HOME/.docker/config.json"
           while IFS=$'\t' read -r src_ref dst_ref; do
             expected_digest="${src_ref#*@}"
-            if existing=$(skopeo inspect --authfile "$authfile" --raw "docker://${dst_ref}" 2>/dev/null | sha256sum | awk '{print "sha256:" $1}'); then
-              if [ "$existing" = "$expected_digest" ]; then
-                echo "Up to date: ${dst_ref} (${expected_digest})"
-                continue
-              fi
+            existing=""
+            if raw_manifest=$(skopeo inspect --authfile "$authfile" --raw "docker://${dst_ref}" 2>/dev/null); then
+              existing=$(printf '%s' "$raw_manifest" | sha256sum | awk '{print "sha256:" $1}')
+            fi
+            if [ "$existing" = "$expected_digest" ]; then
+              echo "Up to date: ${dst_ref} (${expected_digest})"
+              continue
             fi
             echo "Mirroring ${src_ref} -> ${dst_ref}"
             skopeo copy --all --preserve-digests \
