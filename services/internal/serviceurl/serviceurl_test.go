@@ -6,6 +6,17 @@ import (
 	"testing"
 )
 
+const (
+	testTimeServerAddr     = "time-server:8080"
+	testIntervalServerAddr = "time-interval-server:8081"
+	testTimeServerAddrEnv  = "TIME_SERVER_ADDR"
+	testTimeServerURLEnv   = "TIME_SERVER_URL"
+	testIntervalAddrEnv    = "TIME_INTERVAL_SERVER_ADDR"
+	testIntervalURLEnv     = "TIME_INTERVAL_SERVER_URL"
+	testHTTPScheme         = "http"
+	testHTTPSScheme        = "https"
+)
+
 func mapGetenv(env map[string]string) func(string) string {
 	return func(k string) string {
 		return env[k]
@@ -31,14 +42,14 @@ func assertBaseURL(t *testing.T, got, wantScheme, wantHost string) {
 
 func TestResolveValidCases(t *testing.T) {
 	spec := Spec{
-		AddrEnv:      "TIME_SERVER_ADDR",
+		AddrEnv:      testTimeServerAddrEnv,
 		SchemeEnv:    "TIME_SERVER_SCHEME",
-		LegacyURLEnv: "TIME_SERVER_URL",
-		DefaultAddr:  "time-server:8080",
+		LegacyURLEnv: testTimeServerURLEnv,
+		DefaultAddr:  testTimeServerAddr,
 	}
 
 	legacyFull := (&url.URL{Scheme: DefaultScheme, Host: "time-server.mvc.svc.cluster.local:8080"}).String()
-	legacyHTTPS := (&url.URL{Scheme: "https", Host: "time-server.example:8443", Path: "/"}).String()
+	legacyHTTPS := (&url.URL{Scheme: testHTTPSScheme, Host: "time-server.example:8443", Path: "/"}).String()
 
 	tests := []struct {
 		name       string
@@ -49,61 +60,61 @@ func TestResolveValidCases(t *testing.T) {
 		{
 			name:       "default short service name and default http scheme",
 			env:        map[string]string{},
-			wantScheme: "http",
-			wantHost:   "time-server:8080",
+			wantScheme: testHTTPScheme,
+			wantHost:   testTimeServerAddr,
 		},
 		{
 			name:       "addr env with short service name",
-			env:        map[string]string{"TIME_SERVER_ADDR": "time-server:8080"},
-			wantScheme: "http",
-			wantHost:   "time-server:8080",
+			env:        map[string]string{testTimeServerAddrEnv: testTimeServerAddr},
+			wantScheme: testHTTPScheme,
+			wantHost:   testTimeServerAddr,
 		},
 		{
 			name:       "addr env trims whitespace and supports host without port",
-			env:        map[string]string{"TIME_SERVER_ADDR": "  time-server  "},
-			wantScheme: "http",
+			env:        map[string]string{testTimeServerAddrEnv: "  time-server  "},
+			wantScheme: testHTTPScheme,
 			wantHost:   "time-server",
 		},
 		{
 			name:       "addr env supports ipv6 host:port",
-			env:        map[string]string{"TIME_SERVER_ADDR": "[::1]:8080"},
-			wantScheme: "http",
+			env:        map[string]string{testTimeServerAddrEnv: "[::1]:8080"},
+			wantScheme: testHTTPScheme,
 			wantHost:   "[::1]:8080",
 		},
 		{
 			name: "scheme env overrides default scheme case-insensitively",
 			env: map[string]string{
-				"TIME_SERVER_ADDR":   "time-server:8443",
-				"TIME_SERVER_SCHEME": "HTTPS",
+				testTimeServerAddrEnv: "time-server:8443",
+				"TIME_SERVER_SCHEME":  "HTTPS",
 			},
-			wantScheme: "https",
+			wantScheme: testHTTPSScheme,
 			wantHost:   "time-server:8443",
 		},
 		{
 			name: "addr env takes precedence over legacy url env",
 			env: map[string]string{
-				"TIME_SERVER_ADDR": "time-server:8080",
-				"TIME_SERVER_URL":  legacyHTTPS,
+				testTimeServerAddrEnv: testTimeServerAddr,
+				testTimeServerURLEnv:  legacyHTTPS,
 			},
-			wantScheme: "http",
-			wantHost:   "time-server:8080",
+			wantScheme: testHTTPScheme,
+			wantHost:   testTimeServerAddr,
 		},
 		{
 			name:       "legacy url env accepted when addr env unset",
-			env:        map[string]string{"TIME_SERVER_URL": legacyFull},
-			wantScheme: "http",
+			env:        map[string]string{testTimeServerURLEnv: legacyFull},
+			wantScheme: testHTTPScheme,
 			wantHost:   "time-server.mvc.svc.cluster.local:8080",
 		},
 		{
 			name:       "legacy url env trims trailing slash and preserves https",
-			env:        map[string]string{"TIME_SERVER_URL": legacyHTTPS},
-			wantScheme: "https",
+			env:        map[string]string{testTimeServerURLEnv: legacyHTTPS},
+			wantScheme: testHTTPSScheme,
 			wantHost:   "time-server.example:8443",
 		},
 		{
 			name:       "legacy url env accepts bare host:port",
-			env:        map[string]string{"TIME_SERVER_URL": "time-server:9090"},
-			wantScheme: "http",
+			env:        map[string]string{testTimeServerURLEnv: "time-server:9090"},
+			wantScheme: testHTTPScheme,
 			wantHost:   "time-server:9090",
 		},
 	}
@@ -121,16 +132,16 @@ func TestResolveValidCases(t *testing.T) {
 
 func TestResolveRejectsInvalidInput(t *testing.T) {
 	spec := Spec{
-		AddrEnv:      "TIME_INTERVAL_SERVER_ADDR",
+		AddrEnv:      testIntervalAddrEnv,
 		SchemeEnv:    "TIME_INTERVAL_SERVER_SCHEME",
-		LegacyURLEnv: "TIME_INTERVAL_SERVER_URL",
-		DefaultAddr:  "time-interval-server:8081",
+		LegacyURLEnv: testIntervalURLEnv,
+		DefaultAddr:  testIntervalServerAddr,
 	}
 
-	withScheme := (&url.URL{Scheme: DefaultScheme, Host: "time-interval-server:8081"}).String()
-	ftpURL := (&url.URL{Scheme: "ftp", Host: "time-interval-server:8081"}).String()
-	withPath := (&url.URL{Scheme: "https", Host: "time-interval-server:8081", Path: "/api"}).String()
-	withQuery := (&url.URL{Scheme: "https", Host: "time-interval-server:8081", RawQuery: "a=1"}).String()
+	withScheme := (&url.URL{Scheme: DefaultScheme, Host: testIntervalServerAddr}).String()
+	ftpURL := (&url.URL{Scheme: "ftp", Host: testIntervalServerAddr}).String()
+	withPath := (&url.URL{Scheme: testHTTPSScheme, Host: testIntervalServerAddr, Path: "/api"}).String()
+	withQuery := (&url.URL{Scheme: testHTTPSScheme, Host: testIntervalServerAddr, RawQuery: "a=1"}).String()
 
 	tests := []struct {
 		name    string
@@ -141,31 +152,31 @@ func TestResolveRejectsInvalidInput(t *testing.T) {
 		{
 			name:    "addr env with scheme rejected",
 			spec:    spec,
-			env:     map[string]string{"TIME_INTERVAL_SERVER_ADDR": withScheme},
+			env:     map[string]string{testIntervalAddrEnv: withScheme},
 			wantErr: "without a scheme",
 		},
 		{
 			name:    "addr env with path rejected",
 			spec:    spec,
-			env:     map[string]string{"TIME_INTERVAL_SERVER_ADDR": "time-interval-server:8081/rpc"},
+			env:     map[string]string{testIntervalAddrEnv: testIntervalServerAddr + "/rpc"},
 			wantErr: "invalid host[:port]",
 		},
 		{
 			name:    "addr env with missing host rejected",
 			spec:    spec,
-			env:     map[string]string{"TIME_INTERVAL_SERVER_ADDR": ":8081"},
+			env:     map[string]string{testIntervalAddrEnv: ":8081"},
 			wantErr: "missing host",
 		},
 		{
 			name:    "addr env with non-numeric port rejected",
 			spec:    spec,
-			env:     map[string]string{"TIME_INTERVAL_SERVER_ADDR": "time-interval-server:abc"},
+			env:     map[string]string{testIntervalAddrEnv: "time-interval-server:abc"},
 			wantErr: "invalid port",
 		},
 		{
 			name:    "addr env with out-of-range port rejected",
 			spec:    spec,
-			env:     map[string]string{"TIME_INTERVAL_SERVER_ADDR": "time-interval-server:70000"},
+			env:     map[string]string{testIntervalAddrEnv: "time-interval-server:70000"},
 			wantErr: "invalid port",
 		},
 		{
@@ -177,24 +188,24 @@ func TestResolveRejectsInvalidInput(t *testing.T) {
 		{
 			name:    "legacy url with unsupported scheme rejected",
 			spec:    spec,
-			env:     map[string]string{"TIME_INTERVAL_SERVER_URL": ftpURL},
+			env:     map[string]string{testIntervalURLEnv: ftpURL},
 			wantErr: "unsupported scheme",
 		},
 		{
 			name:    "legacy url with path rejected",
 			spec:    spec,
-			env:     map[string]string{"TIME_INTERVAL_SERVER_URL": withPath},
+			env:     map[string]string{testIntervalURLEnv: withPath},
 			wantErr: "unexpected path",
 		},
 		{
 			name:    "legacy url with query rejected",
 			spec:    spec,
-			env:     map[string]string{"TIME_INTERVAL_SERVER_URL": withQuery},
+			env:     map[string]string{testIntervalURLEnv: withQuery},
 			wantErr: "not allowed",
 		},
 		{
 			name:    "empty default addr with unset env rejected",
-			spec:    Spec{AddrEnv: "TIME_SERVER_ADDR"},
+			spec:    Spec{AddrEnv: testTimeServerAddrEnv},
 			env:     map[string]string{},
 			wantErr: "no address configured",
 		},
@@ -214,17 +225,17 @@ func TestResolveRejectsInvalidInput(t *testing.T) {
 }
 
 func TestFromEnvUsesProcessEnvironment(t *testing.T) {
-	t.Setenv("TIME_SERVER_ADDR", "time-server:8080")
+	t.Setenv(testTimeServerAddrEnv, testTimeServerAddr)
 	t.Setenv("TIME_SERVER_SCHEME", "")
 
 	got, err := FromEnv(Spec{
-		AddrEnv:      "TIME_SERVER_ADDR",
+		AddrEnv:      testTimeServerAddrEnv,
 		SchemeEnv:    "TIME_SERVER_SCHEME",
-		LegacyURLEnv: "TIME_SERVER_URL",
+		LegacyURLEnv: testTimeServerURLEnv,
 		DefaultAddr:  "fallback:8080",
 	})
 	if err != nil {
 		t.Fatalf("FromEnv() error: %v", err)
 	}
-	assertBaseURL(t, got, "http", "time-server:8080")
+	assertBaseURL(t, got, testHTTPScheme, testTimeServerAddr)
 }
