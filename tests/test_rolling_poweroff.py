@@ -214,7 +214,7 @@ def test_rolling_host_poweroff_procedure(
         # STEP 1: Establish Baseline Load and Health Metrics (rolling.md Step 1)
         # =========================================================================
         _wait_k8s_nodes_ready(k8s_env, expected_count=3, timeout_s=120)
-        etcd_baseline = wait_for_etcd_quorum_and_stability(proxmox_harness, survivor_ip, all_ips, ssh_user=ssh_user)
+        etcd_baseline = wait_for_etcd_quorum_and_stability(proxmox_harness, all_ips, ssh_user=ssh_user)
         assert etcd_baseline["healthy_count"] == 3
 
         lb_endpoint = f"http://127.0.0.1:{local_lb_port}/interval.v1.TimeIntervalService/GetInterval"
@@ -252,8 +252,9 @@ def test_rolling_host_poweroff_procedure(
         assert str(host2["ip"]) in step2_stats["backends"] or str(host3["ip"]) in step2_stats["backends"]
 
         # Confirm etcd still has 2/3 quorum while Host 1 is down
-        etcd_2of3 = query_etcd_member_health(proxmox_harness, survivor_ip, all_ips, ssh_user=ssh_user)
-        assert etcd_2of3["healthy_count"] == 2 and etcd_2of3["leader"], f"Expected 2/3 etcd quorum: {etcd_2of3}"
+        etcd_2of3 = query_etcd_member_health(proxmox_harness, all_ips, ssh_user=ssh_user)
+        assert etcd_2of3["healthy_count"] == 2, f"Expected 2/3 etcd quorum: {etcd_2of3}"
+        assert etcd_2of3["leader"], f"Expected an etcd leader with 2/3 quorum: {etcd_2of3}"
 
         # =========================================================================
         # STEP 3: Restore Host 1 & Wait for Full etcd + Node Readiness (rolling.md Step 3)
@@ -262,7 +263,7 @@ def test_rolling_host_poweroff_procedure(
         proxmox_harness.power_on_vm(int(host1["vm_id"]))
 
         _wait_k8s_nodes_ready(k8s_env, expected_count=3, timeout_s=300)
-        etcd_restored = wait_for_etcd_quorum_and_stability(proxmox_harness, survivor_ip, all_ips, ssh_user=ssh_user)
+        etcd_restored = wait_for_etcd_quorum_and_stability(proxmox_harness, all_ips, ssh_user=ssh_user)
         assert etcd_restored["healthy_count"] == 3
         _wait_lb_backend_states(local_lb_port, set(all_ips), set(), timeout_s=120)
         load_tester.record_event("host1_fully_restored", "3/3 nodes Ready, 3/3 etcd stable, 3/3 LB backends UP")
@@ -288,7 +289,7 @@ def test_rolling_host_poweroff_procedure(
         time.sleep(20)
 
         # Verify etcd at 1/3 has lost write quorum (control-plane write fails/times out)
-        etcd_1of3 = query_etcd_member_health(proxmox_harness, survivor_ip, all_ips, ssh_user=ssh_user)
+        etcd_1of3 = query_etcd_member_health(proxmox_harness, all_ips, ssh_user=ssh_user)
         assert etcd_1of3["healthy_count"] <= 1, f"Expected etcd quorum loss (<=1 healthy), got: {etcd_1of3}"
         quorum_write = subprocess.run(
             [
@@ -330,7 +331,7 @@ def test_rolling_host_poweroff_procedure(
         proxmox_harness.power_on_vm(int(host2["vm_id"]))
 
         _wait_k8s_nodes_ready(k8s_env, expected_count=3, timeout_s=360)
-        etcd_final = wait_for_etcd_quorum_and_stability(proxmox_harness, survivor_ip, all_ips, ssh_user=ssh_user)
+        etcd_final = wait_for_etcd_quorum_and_stability(proxmox_harness, all_ips, ssh_user=ssh_user)
         assert etcd_final["healthy_count"] == 3
         _wait_lb_backend_states(local_lb_port, set(all_ips), set(), timeout_s=120)
 
@@ -351,7 +352,8 @@ def test_rolling_host_poweroff_procedure(
         json_path, md_path = save_rolling_audit(audit, OUTPUT_DIR)
         log.info("Rolling failure audit saved to %s and %s:\n%s", json_path, md_path, format_audit_markdown(audit))
 
-        assert json_path.exists() and md_path.exists()
+        assert json_path.exists()
+        assert md_path.exists()
         assert audit["overall"]["ok"] >= 100
         assert audit["overall"]["error_rate"] < 0.15, f"Overall error rate exceeded SLO: {audit['overall']}"
     finally:

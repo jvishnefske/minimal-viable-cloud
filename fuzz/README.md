@@ -8,6 +8,7 @@ hand-edited text. Each target checks an invariant, not just "does not crash".
 | `fuzz_sloc.py` | `scripts/compare_os_sloc.count_text_sloc` | SLOC never exceeds the non-blank line count; trailing blank lines never change it |
 | `fuzz_trace.py` | `harness/observability.extract_trace_details` | Any JSON document yields a well-formed summary; proxy services are a subset of services |
 | `fuzz_network_plan.py` | `harness/config.parse_network_plan` | Only `ValueError` on bad input; an accepted plan keeps every guest inside the subnet and renders exactly the expected dnsmasq lines |
+| `fuzz_etcd_probe.py` | `harness/rolling.parse_etcd_probe_output` | Only `ValueError` on bad input; fields are always the right types |
 | `fuzz_airgap_path.py` | `harness/airgap_http_server.resolve_artifact` | A request path only ever resolves to a regular file inside the artifact root (`..`, encodings, symlinks) |
 
 Seed inputs live in `corpus/<target>/`. For `fuzz_sloc.py` and `fuzz_trace.py` the first byte of

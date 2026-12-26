@@ -451,52 +451,93 @@ def save_rolling_audit(audit: dict[str, Any], out_dir: Path) -> tuple[Path, Path
     return json_path, md_path
 
 
-def query_etcd_member_health(
-    pve: ProxmoxHarness, probe_node_ip: str, member_ips: list[str], ssh_user: str = "core"
-) -> dict[str, Any]:
-    """Query k3s embedded etcd `/health` and `/metrics` on each member via the plain-HTTP metrics listener 127.0.0.1:2382.
+_ETCD_TLS_DIR = "/var/lib/rancher/k3s/server/tls/etcd"
+_ETCD_LEADER_METRIC = "etcd_server_is_leader"
+_ETCD_LEADER_CHANGES_METRIC = "etcd_server_leader_changes_seen_total"
 
-    Uses only `curl` on the guest (Fedora CoreOS does not ship python3) and parses JSON on the test host.
+
+def _etcd_probe_script() -> str:
+    """Shell probe printing etcd's /health JSON on line 1 and its /metrics after it.
+
+    k3s serves only gRPC on :2379 (plain HTTP gets 415). etcd's HTTP /health and /metrics are on the
+    metrics listener 127.0.0.1:2382, which is plain http on stock etcd but may be TLS on k3s: try http,
+    then https with the etcd client pair, then fall back to the API server's etcd readiness check.
     """
-    # k3s serves only gRPC on :2379 (plain HTTP gets 415). etcd's HTTP /health and /metrics are on the
-    # metrics listener 127.0.0.1:2382 (plain http), which needs no client certs.
-    # 2382 is plain http on stock etcd but k3s may serve TLS there: try http, then https with the etcd client pair.
-    d = "/var/lib/rancher/k3s/server/tls/etcd"
+    d = _ETCD_TLS_DIR
     tls = f"--cacert {d}/server-ca.crt --cert {d}/client.crt --key {d}/client.key"
     curl = "curl -sS --max-time 3"
-    probe = (
+    return (
         f"for u in http https; do o=$({curl} -k $([ $u = https ] && echo '{tls}') $u://127.0.0.1:2382/health 2>/dev/null) "
         f'&& [ -n "$o" ] && {{ echo "$o"; {curl} -k $([ $u = https ] && echo \'{tls}\') $u://127.0.0.1:2382/metrics; exit 0; }}; done; '
         f'o=$(k3s kubectl get --raw /readyz/etcd 2>/dev/null) && [ "$o" = ok ] && echo \'{{"health":"true"}}\''
     )
+
+
+@dataclass(frozen=True)
+class EtcdMemberProbe:
+    """One member's parsed etcd probe output."""
+
+    healthy: bool
+    is_leader: bool | None
+    leader_changes: int | None
+
+
+def parse_etcd_probe_output(stdout: str) -> EtcdMemberProbe:
+    """Parse the probe script's output: `/health` JSON on the first line, Prometheus metrics after it.
+
+    Raises ValueError when the first line is not JSON or a metric value is not a number.
+    """
+    head, _, metrics = stdout.partition("\n")
+    health = json.loads(head.strip())
+    healthy = isinstance(health, dict) and str(health.get("health", "")).lower() == "true"
+    is_leader: bool | None = None
+    leader_changes: int | None = None
+    for line in metrics.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        if parts[0] == _ETCD_LEADER_METRIC:
+            is_leader = parts[1] == "1"
+        elif parts[0] == _ETCD_LEADER_CHANGES_METRIC:
+            value = float(parts[1])
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{_ETCD_LEADER_CHANGES_METRIC} is not a finite count: {parts[1]!r}")
+            leader_changes = int(value)
+    return EtcdMemberProbe(healthy=healthy, is_leader=is_leader, leader_changes=leader_changes)
+
+
+def _probe_etcd_member(pve: ProxmoxHarness, ip: str, ssh_user: str, probe: str) -> EtcdMemberProbe | str:
+    """Probe one member; return its parsed result or an error description."""
+    try:
+        r = pve.guest_ssh(ip, ssh_user, f"sudo bash -c {shlex.quote(probe)}", check=False, timeout=15)
+        if r.returncode != 0 or not r.stdout.partition("\n")[0].strip():
+            return f"rc={r.returncode} out={r.stdout.strip()[:120]!r} err={r.stderr.strip()[:200]!r}"
+        return parse_etcd_probe_output(r.stdout)
+    except (subprocess.TimeoutExpired, ValueError, OSError) as exc:
+        return f"{type(exc).__name__}: {exc}"[:200]
+
+
+def query_etcd_member_health(pve: ProxmoxHarness, member_ips: list[str], ssh_user: str = "core") -> dict[str, Any]:
+    """Query k3s embedded etcd `/health` and `/metrics` on each member via the metrics listener 127.0.0.1:2382.
+
+    Uses only `curl` on the guest (Fedora CoreOS does not ship python3) and parses the output on the test host.
+    """
+    probe = _etcd_probe_script()
     health: dict[str, bool] = {}
     leaders: dict[str, bool] = {}
     changes: dict[str, int] = {}
     errors: dict[str, str] = {}
     for ip in member_ips:
-        ok = False
-        try:
-            r = pve.guest_ssh(
-                ip,
-                ssh_user,
-                f"sudo bash -c {shlex.quote(probe)}",
-                check=False,
-                timeout=15,
-            )
-            head, _, metrics = r.stdout.partition("\n")
-            if r.returncode == 0 and head.strip():
-                ok = str(json.loads(head.strip()).get("health", "")).lower() == "true"
-                for line in metrics.splitlines():
-                    parts = line.split()
-                    if len(parts) == 2 and parts[0] == "etcd_server_is_leader":
-                        leaders[ip] = parts[1] == "1"
-                    elif len(parts) == 2 and parts[0] == "etcd_server_leader_changes_seen_total":
-                        changes[ip] = int(float(parts[1]))
-            else:
-                errors[ip] = f"rc={r.returncode} out={r.stdout.strip()[:120]!r} err={r.stderr.strip()[:200]!r}"
-        except (subprocess.TimeoutExpired, ValueError, OSError) as exc:
-            errors[ip] = f"{type(exc).__name__}: {exc}"[:200]
-        health[ip] = ok
+        result = _probe_etcd_member(pve, ip, ssh_user, probe)
+        if isinstance(result, str):
+            errors[ip] = result
+            health[ip] = False
+            continue
+        health[ip] = result.healthy
+        if result.is_leader is not None:
+            leaders[ip] = result.is_leader
+        if result.leader_changes is not None:
+            changes[ip] = result.leader_changes
     if errors:
         log.warning("etcd health probe errors: %s", errors)
 
@@ -510,9 +551,31 @@ def query_etcd_member_health(
     }
 
 
+@dataclass
+class _EtcdStability:
+    """Counts consecutive fully-healthy probes that report the same leader and raft term."""
+
+    member_count: int
+    leader: str | None = None
+    term: Any = None
+    checks: int = 0
+
+    def observe(self, info: dict[str, Any]) -> bool:
+        """Record one probe; True once two consecutive probes agree on a healthy, stable cluster."""
+        if info.get("healthy_count") != self.member_count or not info.get("leader"):
+            self.checks = 0
+            return False
+        if info["leader"] == self.leader and info.get("raft_term") == self.term:
+            self.checks += 1
+        else:
+            self.leader = info["leader"]
+            self.term = info.get("raft_term")
+            self.checks = 1
+        return self.checks >= 2
+
+
 def wait_for_etcd_quorum_and_stability(
     pve: ProxmoxHarness,
-    probe_node_ip: str,
     member_ips: list[str],
     *,
     ssh_user: str = "core",
@@ -521,35 +584,23 @@ def wait_for_etcd_quorum_and_stability(
     """Wait until all etcd members report healthy AND leader/raftTerm stay stable across consecutive probes."""
     deadline = time.monotonic() + timeout_s
     last_info: dict[str, Any] = {}
-    stable_leader: str | None = None
-    stable_term: str | None = None
-    stable_checks = 0
+    stability = _EtcdStability(member_count=len(member_ips))
 
     while time.monotonic() < deadline:
         try:
-            info = query_etcd_member_health(pve, probe_node_ip, member_ips, ssh_user=ssh_user)
-            last_info = info
-            if info.get("healthy_count") == len(member_ips) and info.get("leader"):
-                if info["leader"] == stable_leader and info.get("raft_term") == stable_term:
-                    stable_checks += 1
-                    if stable_checks >= 2:
-                        log.info(
-                            "etcd cluster healthy (%d/%d) with stable leader=%s term=%s",
-                            info["healthy_count"],
-                            len(member_ips),
-                            info["leader"],
-                            info.get("raft_term"),
-                        )
-                        return info
-                else:
-                    stable_leader = info["leader"]
-                    stable_term = info.get("raft_term")
-                    stable_checks = 1
-            else:
-                stable_checks = 0
+            last_info = query_etcd_member_health(pve, member_ips, ssh_user=ssh_user)
+            if stability.observe(last_info):
+                log.info(
+                    "etcd cluster healthy (%d/%d) with stable leader=%s term=%s",
+                    last_info["healthy_count"],
+                    len(member_ips),
+                    last_info["leader"],
+                    last_info.get("raft_term"),
+                )
+                return last_info
         except Exception as exc:
             log.debug("Waiting for etcd health: %s", exc)
-            stable_checks = 0
+            stability.checks = 0
         time.sleep(3)
 
     raise TimeoutError(f"Timed out waiting for {len(member_ips)}/3 healthy stable etcd cluster; last={last_info}")

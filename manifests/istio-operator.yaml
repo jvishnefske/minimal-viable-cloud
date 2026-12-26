@@ -5,6 +5,10 @@ metadata:
   namespace: istio-system
 spec:
   profile: minimal
+  # Pin the control-plane and proxy images; keep in step with the gateway image in
+  # manifests/overlays/fedora-coreos-ha/istio-gateway.yaml (tests/test_unit_manifests.py checks both).
+  hub: docker.io/istio
+  tag: 1.31.3
   meshConfig:
     accessLogFile: /dev/stdout
     accessLogEncoding: JSON
