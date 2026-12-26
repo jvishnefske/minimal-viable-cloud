@@ -12,6 +12,7 @@ spec:
       tcp:
         connectTimeout: 500ms
     outlierDetection:
+      splitExternalLocalOriginErrors: true
       consecutive5xxErrors: 1
       consecutiveGatewayErrors: 1
       consecutiveLocalOriginFailures: 1
@@ -52,6 +53,7 @@ spec:
       tcp:
         connectTimeout: 500ms
     outlierDetection:
+      splitExternalLocalOriginErrors: true
       consecutive5xxErrors: 1
       consecutiveGatewayErrors: 1
       consecutiveLocalOriginFailures: 1

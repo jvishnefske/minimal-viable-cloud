@@ -1,0 +1,26 @@
+# Kubernetes & Istio Manifests (`manifests/`)
+
+Kustomize sources deployed via gitless Flux OCI artifacts in two ordered layers (`mvc-app` depends on `mvc-infra`).
+
+## Layout
+
+- [istio-operator.yaml](istio-operator.yaml) — `IstioOperator` spec (pinned Istio `1.31.3`, JSON stdout access logs, Tempo OTel tracing provider, resource limits).
+- `infra/` — Platform Flux Kustomization (`mvc-infra`): `mvc` namespace (`istio-injection: enabled`), `STRICT` `PeerAuthentication`, mesh `Telemetry`, Tempo, Prometheus, and Grafana + provisioned `mvc-istio-mesh` dashboard.
+- `base/` — Shared application manifests (`time-server`, `time-interval-server`, `time-interval-client`) and Istio `DestinationRule` / `VirtualService` routing (`ISTIO_MUTUAL`).
+- `overlays/` — Target overlays layered onto `base/`:
+  - `fedora-coreos/`, `ubuntu-core/`, `nixos/` — 1-server distro overlays (patch `OS_DISTRO`).
+  - `fedora-coreos-ha/` — 3-server HA overlay (3 replicas, host anti-affinity, PDBs, Istio retries + outlier detection, and 3-replica `mvc-ingressgateway` on NodePort `30080`).
+
+## Validate Offline
+
+```bash
+nix develop --command bash -c '
+  set -euo pipefail
+  tmp=$(mktemp -d) && trap "rm -rf $tmp" EXIT
+  kubectl kustomize manifests/infra > "$tmp/infra.yaml"
+  kubectl kustomize manifests/overlays/fedora-coreos > "$tmp/app.yaml"
+  istioctl analyze --use-kube=false --all-namespaces "$tmp/infra.yaml" "$tmp/app.yaml"
+'
+```
+
+See [docs/onboarding-istio.md](../docs/onboarding-istio.md) and [docs/adding-a-service.md](../docs/adding-a-service.md).
