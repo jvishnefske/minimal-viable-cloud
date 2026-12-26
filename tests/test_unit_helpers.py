@@ -252,3 +252,50 @@ def test_butane_compile_helper() -> None:
     ign = json.loads(out["ignition_json"])
     assert ign["ignition"]["version"].startswith("3.")
     assert ign["passwd"]["users"][0]["name"] == "core"
+
+
+def test_pinned_session_accepts_only_the_pinned_cert(tmp_path) -> None:
+    """The PVE API session verifies a self-signed cert by fingerprint, without verify=False."""
+    import hashlib
+    import http.server
+    import ssl
+    import threading
+
+    import requests
+
+    from harness.proxmox import _FingerprintAdapter
+
+    cert, key = tmp_path / "c.pem", tmp_path / "k.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(cert),
+         "-days", "1", "-subj", "/CN=pve"],
+        check=True, capture_output=True,
+    )  # fmt: skip
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"https://127.0.0.1:{server.server_port}/"
+    good = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+    try:
+        for fingerprint, ok in ((good, True), ("00" * 32, False)):
+            session = requests.Session()
+            session.mount("https://", _FingerprintAdapter(fingerprint))
+            if ok:
+                assert session.get(url, timeout=5).text == "ok"
+            else:
+                with pytest.raises(requests.exceptions.SSLError):
+                    session.get(url, timeout=5)
+    finally:
+        server.shutdown()

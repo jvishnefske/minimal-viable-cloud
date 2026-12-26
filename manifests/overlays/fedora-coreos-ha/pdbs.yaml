@@ -1,0 +1,21 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: time-server-pdb
+  namespace: mvc
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: time-server
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: time-interval-server-pdb
+  namespace: mvc
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: time-interval-server

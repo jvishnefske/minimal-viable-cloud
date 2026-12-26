@@ -33,6 +33,7 @@ from harness.config import (
     PVE_CPUS,
     PVE_FQDN,
     PVE_GIT_PORT,
+    PVE_HA_LB_PORT,
     PVE_HOSTNAME,
     PVE_OCI_REGISTRY_PORT,
     PVE_PASSWORD_FILE,
@@ -569,17 +570,6 @@ class ProxmoxHarness:
             _terminate_proc(tar_proc, timeout=5)
             _terminate_proc(ssh_proc, timeout=5)
 
-        self.pve_scp(
-            BUNDLE_VM_DIR / "fedora-coreos-qemu.qcow2",
-            "/var/lib/vz/import/fedora-coreos.qcow2",
-            cache_key="import-fcos",
-        )
-        self.pve_scp(
-            BUNDLE_VM_DIR / "ubuntu-core-26-amd64.qcow2",
-            "/var/lib/vz/import/ubuntu-core-26.qcow2",
-            cache_key="import-ucore",
-        )
-
         self.pve_scp(BUNDLE_BIN_DIR / "registry", "/usr/local/bin/registry", cache_key="oci-registry-bin")
         reg_setup = textwrap.dedent(
             f"""\
@@ -692,6 +682,119 @@ class ProxmoxHarness:
         if not rbd_storages:
             raise RuntimeError(f"Expected Proxmox RBD storage '{CEPH_STORAGE_ID}' not found in API: {storages}")
         log.info("Verified Ceph RBD storage '%s' active via Proxmox API.", CEPH_STORAGE_ID)
+
+    def ensure_guest_template_in_ceph(self, distro: str) -> int:
+        """Stream a compressed `.raw.zst` OS image directly over SSH into Ceph RBD (`rbd import -`)
+        and register a Proxmox VM template for instant Copy-on-Write linked clones.
+
+        Eliminates SCP and intermediate `/var/lib/vz/import/` filesystem copies entirely.
+        """
+        specs: dict[str, tuple[int, str, str, str]] = {
+            "fedora-coreos": (901, "fcos-template", "fedora-coreos.raw.zst", ""),
+            "fedora-coreos-ha": (901, "fcos-template", "fedora-coreos.raw.zst", ""),
+            "ubuntu-core": (902, "ucore-template", "ubuntu-core-26.raw.zst", "--bios ovmf --machine q35"),
+            "nixos": (903, "nixos-template", "nixos-mvc.raw.zst", "--bios ovmf --machine q35"),
+        }
+        if distro not in specs:
+            raise ValueError(f"Unknown guest distro for Ceph RBD template: {distro}")
+
+        tmpl_id, tmpl_name, filename, extra_qm_args = specs[distro]
+        cache_key = f"ceph-tmpl-{tmpl_id}"
+        if cache_key in self._uploaded_files:
+            return tmpl_id
+
+        src_path = BUNDLE_VM_DIR / filename
+        disk_name = f"vm-{tmpl_id}-disk-0"
+        log.info(
+            "Streaming %s (%.0f MiB) directly into Ceph RBD %s/%s (template VM %d)...",
+            filename,
+            src_path.stat().st_size / (1024 * 1024),
+            CEPH_POOL_NAME,
+            disk_name,
+            tmpl_id,
+        )
+        remote_cmd = (
+            f"set -euo pipefail; "
+            f"zstd -dc | rbd import --image-format 2 - {CEPH_POOL_NAME}/{disk_name}; "
+            f"qm create {tmpl_id} --name {tmpl_name} --memory 1024 --cores 2 "
+            f"--scsihw virtio-scsi-pci --scsi0 {CEPH_STORAGE_ID}:{disk_name} --boot order=scsi0 {extra_qm_args}; "
+            f"qm template {tmpl_id}"
+        )
+        with src_path.open("rb") as src_f:
+            res = subprocess.run(
+                ["ssh", *self._ssh_base_args(), "-p", str(self.ssh_port), "root@127.0.0.1", remote_cmd],
+                stdin=src_f,
+                capture_output=True,
+                timeout=300,
+            )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"Direct Ceph RBD stream failed for {filename} (rc={res.returncode}):\n"
+                f"STDOUT:\n{res.stdout.decode('utf-8', errors='replace')}\n"
+                f"STDERR:\n{res.stderr.decode('utf-8', errors='replace')}"
+            )
+        self._uploaded_files.add(cache_key)
+        log.info("Ceph RBD template %d (%s) ready for instant CoW clones.", tmpl_id, tmpl_name)
+        return tmpl_id
+
+    def start_ha_load_balancer(
+        self,
+        backend_ips: list[str],
+        *,
+        app_port: int = 30080,
+        health_port: int = 30021,
+        lb_port: int = PVE_HA_LB_PORT,
+    ) -> None:
+        """Deploy and start an active-health-checking HTTP load balancer on Proxmox for HA tests."""
+        from harness.rolling import HA_LB_SCRIPT
+
+        lb_local = self.session_dir / "mvc-ha-lb.py"
+        lb_local.write_text(HA_LB_SCRIPT, encoding="utf-8")
+        self.pve_scp(lb_local, "/usr/local/bin/mvc-ha-lb.py")
+
+        backends_env = ",".join(backend_ips)
+        setup_lb = textwrap.dedent(
+            f"""\
+            set -euxo pipefail
+            chmod +x /usr/local/bin/mvc-ha-lb.py
+            cat > /etc/systemd/system/mvc-ha-lb.service <<'LBUNIT'
+            [Unit]
+            Description=MVC HA HTTP Load Balancer with Active Health Checks
+            After=network.target
+
+            [Service]
+            Type=simple
+            Environment=LB_PORT={lb_port}
+            Environment=LB_BACKENDS={backends_env}
+            Environment=LB_APP_PORT={app_port}
+            Environment=LB_HEALTH_PORT={health_port}
+            ExecStart=/usr/bin/python3 /usr/local/bin/mvc-ha-lb.py
+            Restart=always
+
+            [Install]
+            WantedBy=multi-user.target
+            LBUNIT
+            systemctl daemon-reload
+            systemctl restart mvc-ha-lb.service
+            sleep 1
+            curl -fsS http://127.0.0.1:{lb_port}/_lb/status >/dev/null
+            """
+        )
+        self.pve_ssh(setup_lb, timeout=60)
+        log.info("Started Proxmox HA load balancer on %s:%d -> %s", PVE_BRIDGE_IP, lb_port, backend_ips)
+
+    def stop_ha_load_balancer(self) -> None:
+        self.pve_ssh("systemctl stop mvc-ha-lb.service || true", check=False, timeout=30)
+
+    def power_off_vm(self, vmid: int) -> None:
+        """Simulate hard host power-off (immediate QEMU stop)."""
+        log.info("Hard powering off Proxmox VM %d (qm stop)...", vmid)
+        self.pve_ssh(f"qm stop {vmid} --skiplock 1", timeout=60)
+
+    def power_on_vm(self, vmid: int) -> None:
+        """Restore power to a stopped Proxmox VM (qm start)."""
+        log.info("Restoring power to Proxmox VM %d (qm start)...", vmid)
+        self.pve_ssh(f"qm start {vmid}", timeout=60)
 
     def destroy_vm(self, vmid: int) -> None:
         log.info("Cleaning up Proxmox VM %d...", vmid)

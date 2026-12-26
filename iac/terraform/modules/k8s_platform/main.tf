@@ -33,13 +33,21 @@ resource "null_resource" "istio_and_flux" {
 
       if [ "${var.enable_istio}" = "true" ]; then
         apply_split_manifest /srv/airgap/manifests/istio-install.yaml "--server-side --force-conflicts"
-        ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
-          "$KUBECTL -n istio-system wait --for=condition=Available deployment/istiod --timeout=4m && for i in \$(seq 1 30); do $KUBECTL get mutatingwebhookconfiguration istio-sidecar-injector -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | grep -q '.' && break; sleep 2; done"
+        if ! ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
+          "$KUBECTL -n istio-system wait --for=condition=Available deployment/istiod --timeout=4m && for i in \$(seq 1 30); do $KUBECTL get mutatingwebhookconfiguration istio-sidecar-injector -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | grep -q '.' && break; sleep 2; done"; then
+          ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
+            "$KUBECTL -n kube-system get pods -o wide; $KUBECTL -n istio-system get pods -o wide; $KUBECTL -n istio-system describe pods; $KUBECTL -n istio-system logs deploy/istiod --tail=50 || true" >&2 || true
+          exit 1
+        fi
       fi
 
       apply_split_manifest /srv/airgap/manifests/flux-install.yaml ""
-      ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
-        "$KUBECTL -n flux-system wait --for=condition=Available deployment/source-controller deployment/kustomize-controller --timeout=4m"
+      if ! ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
+        "$KUBECTL -n flux-system wait --for=condition=Available deployment/source-controller deployment/kustomize-controller --timeout=4m"; then
+        ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
+          "$KUBECTL -n flux-system get pods -o wide; $KUBECTL -n flux-system describe pods || true" >&2 || true
+        exit 1
+      fi
     EOT
   }
 }

@@ -2,6 +2,7 @@ variable "proxmox_node" { type = string }
 variable "proxmox_ssh_host" { type = string }
 variable "proxmox_ssh_port" { type = number }
 variable "ceph_storage_id" { type = string }
+variable "template_vm_id" { type = number }
 variable "vm_id" { type = number }
 variable "vm_name" { type = string }
 variable "vm_ip" { type = string }

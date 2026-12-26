@@ -1,0 +1,29 @@
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: mvc-app
+  namespace: flux-system
+spec:
+  interval: 15s
+  url: oci://${oci_registry}/${oci_repo}
+  insecure: true
+  ref:
+    tag: ${oci_tag}
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: mvc-app
+  namespace: flux-system
+spec:
+  interval: 15s
+  path: ./
+  prune: true
+  wait: true
+  timeout: 5m
+  # Test service rolls out only after the platform (mesh, telemetry, Grafana) is Ready.
+  dependsOn:
+    - name: mvc-infra
+  sourceRef:
+    kind: OCIRepository
+    name: mvc-app

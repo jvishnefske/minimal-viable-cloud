@@ -44,6 +44,7 @@ OCI_REGISTRY_IMAGE = "docker.io/library/registry:2.8.3"
 APP_OCI_IMAGES = [
     "docker.io/grafana/tempo:2.6.1",
     "docker.io/grafana/grafana:11.3.0",
+    "docker.io/prom/prometheus:v2.55.1",
 ]
 
 NETWORK_CONFIG_FILE = Path(os.environ.get("MVC_NETWORK_CONFIG", str(REPO_ROOT / "harness" / "network.toml")))
@@ -163,6 +164,7 @@ PVE_SUBNET = NETWORK.subnet
 PVE_PREFIX_LEN = NETWORK.prefix_len
 PVE_GIT_PORT = 8090
 PVE_OCI_REGISTRY_PORT = 5000
+PVE_HA_LB_PORT = 8088
 
 CEPH_POOL_NAME = "vm-pool"
 CEPH_STORAGE_ID = "vm-pool"
@@ -176,6 +178,7 @@ PVE_CPUS = int(os.environ.get("MVC_PVE_CPUS", "8"))
 GUEST_FEDORA = {
     "distro": "fedora-coreos",
     "vmid": 201,
+    "template_vmid": 901,
     "name": NETWORK.guests["fedora-coreos"].name,
     "mac": NETWORK.guests["fedora-coreos"].mac,
     "ip": NETWORK.guests["fedora-coreos"].ip,
@@ -188,6 +191,7 @@ GUEST_FEDORA = {
 GUEST_UBUNTU_CORE = {
     "distro": "ubuntu-core",
     "vmid": 202,
+    "template_vmid": 902,
     "name": NETWORK.guests["ubuntu-core"].name,
     "mac": NETWORK.guests["ubuntu-core"].mac,
     "ip": NETWORK.guests["ubuntu-core"].ip,
@@ -195,6 +199,50 @@ GUEST_UBUNTU_CORE = {
     "ram_mb": 4608,
     "cpus": 4,
     "k8s_api_port": 16443,
+}
+
+
+GUEST_NIXOS = {
+    "distro": "nixos",
+    "vmid": 203,
+    "template_vmid": 903,
+    "name": NETWORK.guests["nixos"].name,
+    "mac": NETWORK.guests["nixos"].mac,
+    "ip": NETWORK.guests["nixos"].ip,
+    "user": "nixos",
+    "ram_mb": 4608,
+    "cpus": 4,
+    "k8s_api_port": 6443,
+}
+
+
+GUEST_FEDORA_HA = {
+    "distro": "fedora-coreos-ha",
+    "template_vmid": 901,
+    "user": "core",
+    "ram_mb": 3584,
+    "cpus": 2,
+    "k8s_api_port": 6443,
+    "nodes": [
+        {
+            "vm_id": 211,
+            "name": NETWORK.guests["fcos-ha-1"].name,
+            "ip": NETWORK.guests["fcos-ha-1"].ip,
+            "mac": NETWORK.guests["fcos-ha-1"].mac,
+        },
+        {
+            "vm_id": 212,
+            "name": NETWORK.guests["fcos-ha-2"].name,
+            "ip": NETWORK.guests["fcos-ha-2"].ip,
+            "mac": NETWORK.guests["fcos-ha-2"].mac,
+        },
+        {
+            "vm_id": 213,
+            "name": NETWORK.guests["fcos-ha-3"].name,
+            "ip": NETWORK.guests["fcos-ha-3"].ip,
+            "mac": NETWORK.guests["fcos-ha-3"].mac,
+        },
+    ],
 }
 
 

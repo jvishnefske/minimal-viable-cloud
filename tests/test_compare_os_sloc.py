@@ -78,13 +78,13 @@ def test_main_prints_table_and_json_for_this_repo(
     assert main() == 0
     table = capsys.readouterr().out
     assert "| fedora-coreos |" in table
-    assert "| nixos | 0 |" in table
+    assert "| nixos |" in table
 
     monkeypatch.setattr(sys, "argv", ["compare_os_sloc.py", "--json"])
     assert main() == 0
     data = json.loads(capsys.readouterr().out)
     assert data["fedora-coreos"]["sloc"] > 0
-    assert data["nixos"]["delta_vs_min_sloc"] is None
+    assert data["nixos"]["sloc"] > 0
 
 
 @pytest.mark.unit

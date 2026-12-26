@@ -20,3 +20,23 @@ ip = "10.20.0.10"
 name = "ucore-node"
 mac = "52:54:00:12:34:20"
 ip = "10.20.0.20"
+
+[guests.nixos]
+name = "nixos-node"
+mac = "52:54:00:12:34:30"
+ip = "10.20.0.30"
+
+[guests.fcos-ha-1]
+name = "fcos-ha-1"
+mac = "52:54:00:12:34:11"
+ip = "10.20.0.11"
+
+[guests.fcos-ha-2]
+name = "fcos-ha-2"
+mac = "52:54:00:12:34:12"
+ip = "10.20.0.12"
+
+[guests.fcos-ha-3]
+name = "fcos-ha-3"
+mac = "52:54:00:12:34:13"
+ip = "10.20.0.13"

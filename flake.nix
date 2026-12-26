@@ -23,8 +23,19 @@
         hashicorp_null
       ];
       tofuWithProviders = pkgs.opentofu.withPlugins (_: tfProviders);
+      nixosMvcSystem = nixpkgs.lib.nixosSystem {
+        inherit system;
+        modules = [ ./iac/nixos/vm-host.nix ];
+      };
+      nixosMvcRawZst = nixosMvcSystem.config.system.build.image;
     in
     {
+      nixosConfigurations.mvc-node = nixosMvcSystem;
+
+      packages.${system} = {
+        nixos-mvc-raw-zst = nixosMvcRawZst;
+      };
+
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [
           pythonEnv

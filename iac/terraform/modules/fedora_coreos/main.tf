@@ -61,10 +61,14 @@ resource "proxmox_virtual_environment_vm" "node" {
     dedicated = var.vm_memory_mb
   }
 
+  clone {
+    vm_id = var.template_vm_id
+    full  = false
+  }
+
   disk {
     datastore_id = var.ceph_storage_id
     interface    = "scsi0"
-    import_from  = "local:import/fedora-coreos.qcow2"
     size         = 24
     file_format  = "raw"
   }

@@ -43,7 +43,7 @@ def _plan_doc() -> dict:
 @pytest.mark.unit
 def test_repo_network_plan_loads_and_matches_guest_config() -> None:
     assert load_network_plan() == NETWORK
-    assert set(NETWORK.guests) == {"fedora-coreos", "ubuntu-core"}
+    assert {"fedora-coreos", "ubuntu-core", "nixos"} <= set(NETWORK.guests)
     assert NETWORK.prefix_len == 24
 
 

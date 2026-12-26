@@ -20,7 +20,12 @@ from harness.config import (
     PVE_HOSTNAME,
     PVE_OCI_REGISTRY_PORT,
 )
-from harness.observability import capture_grafana_trace_screenshot, wait_for_otel_trace
+from harness.observability import (
+    capture_grafana_dashboard_screenshot,
+    capture_grafana_trace_screenshot,
+    wait_for_istio_metrics,
+    wait_for_otel_trace,
+)
 from harness.proxmox import ProxmoxHarness
 
 log = logging.getLogger(__name__)
@@ -88,6 +93,7 @@ def build_tf_vars(
         "proxmox_ssh_host": "127.0.0.1",
         "proxmox_ssh_port": pve_ssh_port,
         "ceph_storage_id": CEPH_STORAGE_ID,
+        "template_vm_id": int(guest_cfg.get("template_vmid", 901)),
         "vm_id": int(guest_cfg["vmid"]),
         "vm_name": str(guest_cfg["name"]),
         "vm_ip": str(guest_cfg["ip"]),
@@ -125,6 +131,78 @@ def assert_istio_sidecars_ready(pods: list[dict[str, Any]], apps: tuple[str, ...
         assert app_statuses and all(s.get("ready") for s in app_statuses), (
             f"App container not ready on {app}: {app_statuses}"
         )
+
+
+def deploy_gitops(
+    pve: ProxmoxHarness,
+    k8s_env: dict[str, str],
+    work_dir: Path,
+    app_overlay: str,
+    tag: str,
+    app_timeout_s: int = 330,
+) -> None:
+    """Publish the two gitless OCI artifacts and reconcile them in order.
+
+    - ``mvc-infra``: ``manifests/infra`` (namespace, Istio logging/metrics/tracing, Tempo, Prometheus, Grafana)
+    - ``mvc-app``: ``manifests/overlays/<app_overlay>`` (test service); its Kustomization dependsOn mvc-infra
+    """
+    local_reg_port, reg_fwd = pve.start_port_forward(PVE_BRIDGE_IP, PVE_OCI_REGISTRY_PORT)
+    try:
+        for name, src in (("infra", MANIFESTS_DIR / "infra"), ("app", MANIFESTS_DIR / "overlays" / app_overlay)):
+            out_dir = work_dir / f"gitless-{name}"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "all.yaml").write_text(
+                _run(["kubectl", "kustomize", str(src)], env=k8s_env, timeout=60), encoding="utf-8"
+            )
+            _run(
+                [
+                    "flux",
+                    "push",
+                    "artifact",
+                    f"oci://127.0.0.1:{local_reg_port}/mvc-{name}:{tag}",
+                    f"--path={out_dir}",
+                    "--source=gitless://minimal-viable-cloud",
+                    f"--revision={tag}@sha1:0000000000000000000000000000000000000001",
+                    "--insecure-registry",
+                ],
+                env=k8s_env,
+                timeout=120,
+            )
+            tpl = (IAC_DIR / "gitops" / f"flux-{name}.yaml.tftpl").read_text(encoding="utf-8")
+            rendered = (
+                tpl.replace("${oci_registry}", pve.oci_registry_addr)
+                .replace("${oci_repo}", f"mvc-{name}")
+                .replace("${oci_tag}", tag)
+            )
+            _run(["kubectl", "apply", "-f", "-"], env=k8s_env, input_text=rendered, timeout=60)
+    finally:
+        pve.stop_port_forward(reg_fwd)
+    for name, timeout_s in (("infra", 330), ("app", app_timeout_s)):
+        try:
+            _run(["flux", "reconcile", "source", "oci", f"mvc-{name}", "--timeout=3m"], env=k8s_env, timeout=210)
+            _run(
+                ["flux", "reconcile", "kustomization", f"mvc-{name}", "--with-source", f"--timeout={timeout_s // 60}m"],
+                env=k8s_env,
+                timeout=timeout_s + 60,
+            )
+        except RuntimeError:
+            _log_flux_diagnostics(k8s_env)
+            raise
+
+
+def _log_flux_diagnostics(k8s_env: dict[str, str]) -> None:
+    """Log cluster state that explains a Flux reconcile failure (best effort)."""
+    for cmd in (
+        ["kubectl", "-n", "flux-system", "get", "kustomization", "-o", "yaml"],
+        ["kubectl", "-n", "mvc", "get", "pods", "-o", "wide"],
+        ["kubectl", "-n", "mvc", "get", "events", "--sort-by=.lastTimestamp"],
+        ["kubectl", "-n", "mvc", "describe", "pods"],
+        ["kubectl", "-n", "istio-system", "get", "pods", "-o", "wide"],
+    ):
+        try:
+            log.error("DIAG (%s):\n%s", " ".join(cmd), _run(cmd, env=k8s_env, timeout=30)[-4000:])
+        except Exception as exc:
+            log.error("DIAG (%s) failed: %s", " ".join(cmd), exc)
 
 
 def run_iac_e2e_test(
@@ -168,6 +246,9 @@ def run_iac_e2e_test(
     grafana_fwd = None
 
     try:
+        # Stream compressed .raw.zst directly over SSH into Ceph RBD template (zero SCP / PVE disk copy)
+        pve.ensure_guest_template_in_ceph(distro)
+
         # 1. Bring up IaC (Butane YAML -> Ignition JSON -> Terraform Provisioning + Istio + Flux)
         _run(
             ["tofu", f"-chdir={IAC_TF_DIR}", "init", "-input=false", f"-plugin-dir={BUNDLE_TF_PLUGINS_DIR}"],
@@ -212,44 +293,8 @@ def run_iac_e2e_test(
         k8s_env = os.environ.copy()
         k8s_env["KUBECONFIG"] = str(kubeconfig)
 
-        # 2. Generate gitless GitOps manifest & push OCI artifact (no Git repo!)
-        manifest_dir = work_dir / "gitless-manifests"
-        manifest_dir.mkdir(parents=True, exist_ok=True)
-        rendered = _run(["kubectl", "kustomize", str(MANIFESTS_DIR / "overlays" / distro)], env=k8s_env, timeout=60)
-        (manifest_dir / "all.yaml").write_text(rendered, encoding="utf-8")
-
-        local_reg_port, reg_fwd = pve.start_port_forward(PVE_BRIDGE_IP, PVE_OCI_REGISTRY_PORT)
-        _run(
-            [
-                "flux",
-                "push",
-                "artifact",
-                f"oci://127.0.0.1:{local_reg_port}/mvc-manifests:{distro}",
-                f"--path={manifest_dir}",
-                "--source=gitless://minimal-viable-cloud",
-                f"--revision={distro}@sha1:0000000000000000000000000000000000000001",
-                "--insecure-registry",
-            ],
-            env=k8s_env,
-            timeout=120,
-        )
-
-        ocirepo_yaml = (
-            (IAC_DIR / "gitops" / "flux-ocirepo.yaml.tftpl")
-            .read_text(encoding="utf-8")
-            .replace("${oci_registry}", pve.oci_registry_addr)
-            .replace("${oci_repo}", "mvc-manifests")
-            .replace("${oci_tag}", distro)
-        )
-        _run(["kubectl", "apply", "-f", "-"], env=k8s_env, input_text=ocirepo_yaml, timeout=60)
-
-        # 3. Reconcile Flux
-        _run(["flux", "reconcile", "source", "oci", "mvc-manifests", "--timeout=3m"], env=k8s_env, timeout=210)
-        _run(
-            ["flux", "reconcile", "kustomization", "mvc-app", "--with-source", "--timeout=5m"],
-            env=k8s_env,
-            timeout=330,
-        )
+        # 2+3. Push gitless OCI artifacts (infra, then test service) and reconcile Flux
+        deploy_gitops(pve, k8s_env, work_dir, distro, distro)
 
         pods = json.loads(_run(["kubectl", "-n", "mvc", "get", "pods", "-o", "json"], env=k8s_env, timeout=30))["items"]
         assert_istio_sidecars_ready(pods)
@@ -302,6 +347,28 @@ def run_iac_e2e_test(
         trace_id, _ = wait_for_otel_trace(tempo_port, distro, trace_id=rpc_trace_id, timeout_s=180)
         assert trace_id == rpc_trace_id
         screenshot_path = capture_grafana_trace_screenshot(grafana_port, trace_id, distro)
+        # 6. Istio metrics reach Prometheus and the provisioned Grafana dashboard renders them
+        wait_for_istio_metrics(
+            grafana_port,
+            generate_traffic=lambda: _run(
+                [
+                    "kubectl",
+                    "-n",
+                    "mvc",
+                    "exec",
+                    "deployment/time-interval-client",
+                    "-c",
+                    "time-interval-client",
+                    "--",
+                    "/usr/local/bin/time-interval-client",
+                    "--once",
+                ],
+                env=k8s_env,
+                timeout=60,
+            ),
+        )
+        dashboard_path = capture_grafana_dashboard_screenshot(grafana_port, distro)
+        assert dashboard_path.exists()
         return trace_id, screenshot_path
     finally:
         for fwd in (grafana_fwd, tempo_fwd, reg_fwd, api_fwd):

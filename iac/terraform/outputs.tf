@@ -33,3 +33,7 @@ output "istio_enabled" {
 output "platform_ready_id" {
   value = module.k8s_platform.platform_ready_id
 }
+
+output "ha_nodes" {
+  value = var.os_variant == "fedora-coreos-ha" ? module.fedora_coreos_ha[0].ha_nodes : []
+}

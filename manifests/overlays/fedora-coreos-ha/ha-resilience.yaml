@@ -1,0 +1,79 @@
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: time-server
+  namespace: mvc
+spec:
+  host: time-server.mvc.svc.cluster.local
+  trafficPolicy:
+    tls:
+      mode: ISTIO_MUTUAL
+    connectionPool:
+      tcp:
+        connectTimeout: 500ms
+    outlierDetection:
+      consecutive5xxErrors: 1
+      consecutiveGatewayErrors: 1
+      consecutiveLocalOriginFailures: 1
+      interval: 1s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 100
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: time-server
+  namespace: mvc
+spec:
+  hosts:
+    - time-server.mvc.svc.cluster.local
+  http:
+    - retries:
+        attempts: 3
+        perTryTimeout: 1s
+        retryOn: 5xx,reset,connect-failure,refused-stream
+      route:
+        - destination:
+            host: time-server.mvc.svc.cluster.local
+            port:
+              number: 8080
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: time-interval-server
+  namespace: mvc
+spec:
+  host: time-interval-server.mvc.svc.cluster.local
+  trafficPolicy:
+    tls:
+      mode: ISTIO_MUTUAL
+    connectionPool:
+      tcp:
+        connectTimeout: 500ms
+    outlierDetection:
+      consecutive5xxErrors: 1
+      consecutiveGatewayErrors: 1
+      consecutiveLocalOriginFailures: 1
+      interval: 1s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 100
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: time-interval-server
+  namespace: mvc
+spec:
+  hosts:
+    - time-interval-server.mvc.svc.cluster.local
+  http:
+    - retries:
+        attempts: 3
+        perTryTimeout: 1s
+        retryOn: 5xx,reset,connect-failure,refused-stream
+      route:
+        - destination:
+            host: time-interval-server.mvc.svc.cluster.local
+            port:
+              number: 8081
