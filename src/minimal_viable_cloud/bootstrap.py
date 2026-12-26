@@ -20,7 +20,7 @@ OsChoice = Literal["nixos", "fedora-coreos", "ubuntu-core"]
 OsVariant = Literal["nixos", "fedora-coreos", "fedora-coreos-ha", "ubuntu-core"]
 
 SUPPORTED_OS_CHOICES: tuple[OsChoice, ...] = ("nixos", "fedora-coreos", "ubuntu-core")
-DEFAULT_OCI_REGISTRY = "10.20.0.1:5000"
+DEFAULT_OCI_REGISTRY = "registry.internal:5000"
 DEFAULT_OCI_TAG = "v0.1.0"
 CLUSTER_CONFIG_FILE = "cluster.yaml"
 EXAMPLE_TFVARS_FILE = "terraform.tfvars.example.json"
@@ -29,6 +29,8 @@ FLUX_INFRA_TEMPLATE = "iac/gitops/flux-infra.yaml.tftpl"
 FLUX_APP_TEMPLATE = "iac/gitops/flux-app.yaml.tftpl"
 _FEDORA_COREOS = "fedora-coreos"
 _FEDORA_COREOS_HA = "fedora-coreos-ha"
+_TOFU_INPUT_FALSE = "-input=false"
+_RENDERED_DIR_NAME = ".rendered"
 _NAME_CLEAN_RE = re.compile(r"[^a-z0-9-]+")
 
 
@@ -131,7 +133,7 @@ def build_example_tfvars(config: ClusterConfig) -> dict[str, object]:
         "template_vm_id": 901,
         "vm_id": 201,
         "vm_name": f"{config.name}-1",
-        "vm_ip": "10.20.0.10",
+        "vm_ip": "<VM_IP>",
         "vm_mac": "52:54:00:12:34:10",
         "vm_memory_mb": 3584 if config.servers >= 3 else 4608,
         "vm_cpus": 2 if config.servers >= 3 else 4,
@@ -139,16 +141,16 @@ def build_example_tfvars(config: ClusterConfig) -> dict[str, object]:
         "ssh_public_key_path": "/path/to/id_ed25519.pub",
         "airgap_http_base": "https://<AIRGAP_HOST>:8090/airgap",
         "airgap_ca_pem": "-----BEGIN CERTIFICATE-----\n<REPLACE_WITH_AIRGAP_CA_PEM>\n-----END CERTIFICATE-----\n",
-        "airgap_dns_server": "10.20.0.1",
+        "airgap_dns_server": "<AIRGAP_DNS_IP>",
         "oci_images": ["mvc-time-services.tar"],
-        "work_dir": f"/tmp/{config.name}-work",
+        "work_dir": f"./.mvc-work/{config.name}",
     }
 
     if config.os_variant == _FEDORA_COREOS_HA:
         payload["ha_nodes"] = [
-            {"vm_id": 201, "name": f"{config.name}-1", "ip": "10.20.0.11", "mac": "52:54:00:12:34:11"},
-            {"vm_id": 202, "name": f"{config.name}-2", "ip": "10.20.0.12", "mac": "52:54:00:12:34:12"},
-            {"vm_id": 203, "name": f"{config.name}-3", "ip": "10.20.0.13", "mac": "52:54:00:12:34:13"},
+            {"vm_id": 201, "name": f"{config.name}-1", "ip": "<NODE_1_IP>", "mac": "52:54:00:12:34:11"},
+            {"vm_id": 202, "name": f"{config.name}-2", "ip": "<NODE_2_IP>", "mac": "52:54:00:12:34:12"},
+            {"vm_id": 203, "name": f"{config.name}-3", "ip": "<NODE_3_IP>", "mac": "52:54:00:12:34:13"},
         ]
 
     return payload
@@ -262,7 +264,7 @@ def resolve_var_file(
 
 
 def _tofu_init_cmd(tofu_bin: str, tf_dir: Path, plugin_dir: Path | None) -> list[str]:
-    cmd = [tofu_bin, f"-chdir={tf_dir}", "init", "-input=false"]
+    cmd = [tofu_bin, f"-chdir={tf_dir}", "init", _TOFU_INPUT_FALSE]
     if plugin_dir is not None:
         cmd.append(f"-plugin-dir={plugin_dir}")
     return cmd
@@ -280,7 +282,7 @@ def build_plan_commands(
     tf_dir = cluster_dir / config.terraform_dir
     return [
         _tofu_init_cmd(tofu_bin, tf_dir, plugin_dir),
-        [tofu_bin, f"-chdir={tf_dir}", "plan", "-input=false", f"-var-file={var_file}"],
+        [tofu_bin, f"-chdir={tf_dir}", "plan", _TOFU_INPUT_FALSE, f"-var-file={var_file}"],
     ]
 
 
@@ -295,14 +297,14 @@ def build_bootstrap_commands(
 ) -> list[list[str]]:
     """Construct the ordered OpenTofu apply + gitless Flux OCI bootstrap commands."""
     tf_dir = cluster_dir / config.terraform_dir
-    render_root = cluster_dir / ".rendered"
+    render_root = cluster_dir / _RENDERED_DIR_NAME
     infra_dir = render_root / "infra"
     app_dir = render_root / "app"
     insecure_flags = ["--insecure-registry"] if insecure_registry else []
 
     return [
         _tofu_init_cmd(tofu_bin, tf_dir, plugin_dir),
-        [tofu_bin, f"-chdir={tf_dir}", "apply", "-input=false", "-auto-approve", f"-var-file={var_file}"],
+        [tofu_bin, f"-chdir={tf_dir}", "apply", _TOFU_INPUT_FALSE, "-auto-approve", f"-var-file={var_file}"],
         ["kubectl", "kustomize", str(cluster_dir / "manifests" / "infra"), "-o", str(infra_dir / "all.yaml")],
         ["kubectl", "kustomize", str(cluster_dir / config.overlay), "-o", str(app_dir / "all.yaml")],
         [
@@ -393,8 +395,8 @@ def bootstrap_cluster(
     config = load_cluster_config(cluster_dir)
     resolved_var_file = resolve_var_file(cluster_dir, config, var_file, dry_run=dry_run)
     if not dry_run:
-        (cluster_dir / ".rendered" / "infra").mkdir(parents=True, exist_ok=True)
-        (cluster_dir / ".rendered" / "app").mkdir(parents=True, exist_ok=True)
+        (cluster_dir / _RENDERED_DIR_NAME / "infra").mkdir(parents=True, exist_ok=True)
+        (cluster_dir / _RENDERED_DIR_NAME / "app").mkdir(parents=True, exist_ok=True)
 
     commands = build_bootstrap_commands(
         cluster_dir,

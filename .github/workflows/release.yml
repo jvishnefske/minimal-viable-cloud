@@ -24,7 +24,7 @@ jobs:
         run: uv build
 
       - name: Validate distributions with twine
-        run: uvx twine check dist/*
+        run: uvx --no-build twine==7.0.0 check dist/*
 
       - name: Smoke-test built wheel via uvx
         run: |

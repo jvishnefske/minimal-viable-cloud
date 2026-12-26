@@ -218,8 +218,8 @@ def test_init_topologies_1_2_3_n(
     assert (target / expected_overlay / "kustomization.yaml").is_file()
     flux_infra = (target / "gitops" / "flux-infra.yaml").read_text(encoding="utf-8")
     flux_app = (target / "gitops" / "flux-app.yaml").read_text(encoding="utf-8")
-    assert "oci://10.20.0.1:5000/mvc-infra" in flux_infra
-    assert "oci://10.20.0.1:5000/mvc-app" in flux_app
+    assert "oci://registry.internal:5000/mvc-infra" in flux_infra
+    assert "oci://registry.internal:5000/mvc-app" in flux_app
     assert "${oci_registry}" not in flux_infra
 
 
@@ -294,7 +294,7 @@ def test_plan_and_bootstrap_dry_run_and_safety_guards(tmp_path: Path, monkeypatc
     )
     assert boot_dry.exit_code == 0, boot_dry.output
     assert "apply -input=false -auto-approve" in boot_dry.output
-    assert "flux push artifact oci://10.20.0.1:5000/mvc-infra:v0.1.0" in boot_dry.output
+    assert "flux push artifact oci://registry.internal:5000/mvc-infra:v0.1.0" in boot_dry.output
     assert "--insecure-registry" in boot_dry.output
     assert "flux reconcile kustomization mvc-app --with-source --timeout=5m" in boot_dry.output
 

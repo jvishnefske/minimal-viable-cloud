@@ -14,7 +14,7 @@ from importlib.resources.abc import Traversable
 from pathlib import Path
 
 _SKIP_DIR_NAMES = frozenset({".terraform", ".generated", "__pycache__"})
-_SKIP_FILE_SUFFIXES = (".pyc", ".pyo", ".tfstate", ".tfvars")
+_SKIP_FILE_SUFFIXES = (".pyc", ".pyo", ".tfstate", ".tfstate.backup", ".tfvars", ".tfvars.json")
 _TEMPLATES_PACKAGE = "minimal_viable_cloud.templates"
 _MANIFESTS_DIR = "manifests"
 _IAC_DIR = "iac"
@@ -41,9 +41,7 @@ def get_templates_root() -> Traversable:
 
 
 def _should_skip_file(name: str) -> bool:
-    if name.endswith(".tfstate.backup") or name.endswith(".tfvars.json"):
-        return True
-    return any(name.endswith(suffix) for suffix in _SKIP_FILE_SUFFIXES)
+    return name.endswith(_SKIP_FILE_SUFFIXES)
 
 
 def read_template_text(relative_path: str) -> str:
