@@ -1,4 +1,6 @@
-# Minimal Viable Cloud — Airgapped IaC (Butane → Ignition → Terraform + Istio + Gitless Flux) & Pytest Suite
+# Minimal Viable Cloud — Design & Airgapped IaC Architecture
+
+> New to this repository? Start with [README.md](README.md) and the onboarding guides under [docs/](docs/getting-started.md). This document covers the standalone IaC architecture, airgap bundle internals, host requirements, and end-to-end Proxmox + Ceph test design.
 
 Standalone Infrastructure-as-Code (`iac/`) with **Istio** service mesh support and an independent, minimal **airgapped `pytest`** suite (`tests/`) that tests the IaC end-to-end on nested-KVM **Proxmox VE 8 + Ceph**.
 
