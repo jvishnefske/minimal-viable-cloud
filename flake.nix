@@ -31,12 +31,32 @@
         modules = [ ./iac/nixos/vm-host.nix ];
       };
       nixosMvcRawZst = nixosMvcSystem.config.system.build.image;
+      nixosMvcUsb = nixpkgs.lib.nixosSystem {
+        inherit system;
+        modules = [ ./iac/nixos/usb-image.nix ];
+      };
+      usbImageRaw = nixosMvcUsb.config.system.build.image;
+      usbImageZip = pkgs.runCommand "mvc-usb-zip" {
+        nativeBuildInputs = [ pkgs.zip pkgs.coreutils ];
+      } ''
+        mkdir -p "$out"
+        workdir=$(mktemp -d)
+        cp "${usbImageRaw}/${nixosMvcUsb.config.image.fileName}" "$workdir/mvc-usb.img"
+        chmod 0644 "$workdir/mvc-usb.img"
+        (cd "$workdir" && zip -9 "$out/mvc-usb.zip" mvc-usb.img)
+        (cd "$out" && sha256sum mvc-usb.zip > SHA256SUMS)
+      '';
     in
     {
-      nixosConfigurations.mvc-node = nixosMvcSystem;
+      nixosConfigurations = {
+        mvc-node = nixosMvcSystem;
+        mvc-usb = nixosMvcUsb;
+      };
 
       packages.${system} = {
         nixos-mvc-raw-zst = nixosMvcRawZst;
+        usb-image-raw = usbImageRaw;
+        usb-image = usbImageZip;
       };
 
       devShells.${system}.default = pkgs.mkShell {
