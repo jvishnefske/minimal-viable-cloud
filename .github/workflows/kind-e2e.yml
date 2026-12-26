@@ -90,7 +90,13 @@ jobs:
 
       - name: Sync Python test dependencies
         if: ${{ steps.fork-guard.outcome == 'skipped' }}
-        run: uv sync --frozen --extra dev --extra test
+        run: |
+          set -euo pipefail
+          uv sync --frozen --no-build --extra dev --extra test --no-install-project
+          dist_dir="${RUNNER_TEMP}/mvc-dist"
+          rm -rf "$dist_dir"
+          uv build --wheel --out-dir "$dist_dir"
+          uv pip install --python .venv/bin/python --no-deps --no-build --reinstall "$dist_dir"/minimal_viable_cloud-*.whl
 
       - name: Restore CLI tools cache
         if: ${{ steps.fork-guard.outcome == 'skipped' }}
