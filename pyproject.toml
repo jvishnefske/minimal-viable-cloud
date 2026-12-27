@@ -125,3 +125,7 @@ ignore = ["E501"]
 dev = [
     "pytest-durations>=1.11.0",
 ]
+
+[tool.coverage.run]
+# Repo-relative paths in coverage.xml, so SonarCloud can match them to files.
+relative_files = true

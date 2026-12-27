@@ -6,8 +6,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"connectrpc.com/connect"
@@ -15,15 +13,13 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 
 	intervalv1 "github.com/minimal-viable-cloud/services/gen/interval/v1"
 	"github.com/minimal-viable-cloud/services/gen/interval/v1/intervalv1connect"
 	timev1 "github.com/minimal-viable-cloud/services/gen/time/v1"
 	"github.com/minimal-viable-cloud/services/gen/time/v1/timev1connect"
+	"github.com/minimal-viable-cloud/services/internal/app"
 	"github.com/minimal-viable-cloud/services/internal/serviceurl"
-	"github.com/minimal-viable-cloud/services/internal/telemetry"
 )
 
 type intervalServer struct {
@@ -91,32 +87,17 @@ func (s *intervalServer) GetInterval(
 }
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	app.Main(run)
+}
 
-	osDistro := os.Getenv("OS_DISTRO")
-	if osDistro == "" {
-		osDistro = "unknown"
-	}
-	serviceName := os.Getenv("OTEL_SERVICE_NAME")
-	if serviceName == "" {
-		serviceName = "time-interval-server-" + osDistro
-	}
-
-	shutdown, err := telemetry.InitTracer(ctx, serviceName)
+// run serves the interval service until ctx is done; the configuration comes from the environment.
+func run(ctx context.Context) error {
+	osDistro, serviceName := app.Identity("time-interval-server")
+	interceptor, stopTracing, err := app.Tracing(ctx, serviceName, otelconnect.WithTrustRemote())
 	if err != nil {
-		log.Fatalf("init tracer: %v", err)
+		return err
 	}
-	defer func() {
-		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = shutdown(shCtx)
-	}()
-
-	otelInterceptor, err := otelconnect.NewInterceptor(otelconnect.WithTrustRemote())
-	if err != nil {
-		log.Fatalf("otelconnect interceptor: %v", err)
-	}
+	defer stopTracing()
 
 	timeServerURL, err := serviceurl.FromEnv(serviceurl.Spec{
 		AddrEnv:      "TIME_SERVER_ADDR",
@@ -125,53 +106,16 @@ func main() {
 		DefaultAddr:  "time-server:8080",
 	})
 	if err != nil {
-		log.Fatalf("resolve time-server address: %v", err)
+		return fmt.Errorf("resolve time-server address: %w", err)
 	}
-
-	timeClient := timev1connect.NewTimeServiceClient(
-		http.DefaultClient,
-		timeServerURL,
-		connect.WithInterceptors(otelInterceptor),
-	)
 
 	hostname, _ := os.Hostname()
 	svc := &intervalServer{
 		osDistro:   osDistro,
 		hostname:   hostname,
-		timeClient: timeClient,
+		timeClient: timev1connect.NewTimeServiceClient(http.DefaultClient, timeServerURL, connect.WithInterceptors(interceptor)),
 	}
-
-	mux := http.NewServeMux()
-	path, handler := intervalv1connect.NewTimeIntervalServiceHandler(
-		svc,
-		connect.WithInterceptors(otelInterceptor),
-	)
-	mux.Handle(path, handler)
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	})
-
-	addr := os.Getenv("LISTEN_ADDR")
-	if addr == "" {
-		addr = ":8081"
-	}
-
-	srv := &http.Server{
-		Addr:    addr,
-		Handler: h2c.NewHandler(mux, &http2.Server{}),
-	}
-
-	go func() {
-		<-ctx.Done()
-		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shCtx)
-	}()
-
-	log.Printf("time-interval-server (%s) listening on %s -> time-server %s",
-		serviceName, addr, timeServerURL)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("serve: %v", err)
-	}
+	path, handler := intervalv1connect.NewTimeIntervalServiceHandler(svc, connect.WithInterceptors(interceptor))
+	name := "time-interval-server (" + serviceName + ") -> time-server " + timeServerURL
+	return app.Serve(ctx, name, ":8081", path, handler)
 }
