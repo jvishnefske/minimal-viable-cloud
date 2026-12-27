@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-db
+  labels:
+    # Deliberately NOT mesh-injected. See ../cluster/namespace.yaml and docs/databases.md.
+    istio-injection: disabled

@@ -102,7 +102,7 @@ See [docs/topologies.md](docs/topologies.md) for diagrams, failure modes, sizing
 
 ## Where to Go Next
 
-- **Onboarding guides:** [docs/getting-started.md](docs/getting-started.md) · [docs/topologies.md](docs/topologies.md) · [docs/onboarding-istio.md](docs/onboarding-istio.md) · [docs/adding-a-service.md](docs/adding-a-service.md) · [docs/hybrid-cloud.md](docs/hybrid-cloud.md) · [docs/databases.md](docs/databases.md) · [docs/roadmap.md](docs/roadmap.md)
+- **Onboarding guides:** [docs/getting-started.md](docs/getting-started.md) · [docs/topologies.md](docs/topologies.md) · [docs/onboarding-istio.md](docs/onboarding-istio.md) · [docs/adding-a-service.md](docs/adding-a-service.md) · [docs/hybrid-cloud.md](docs/hybrid-cloud.md) · [docs/databases.md](docs/databases.md) · [docs/backup-recovery.md](docs/backup-recovery.md) · [docs/roadmap.md](docs/roadmap.md)
 - **Bootable USB image:** [docs/usb-image.md](docs/usb-image.md) — UEFI x86_64 zip image with single-file `mvc.env` Flux OCI config and optional offline airgap bundle support.
 - **Architecture & airgap internals:** [DESIGN.md](DESIGN.md)
 - **Repo layout:** [iac/](iac/README.md) (Terraform, Butane, NixOS, Flux templates) · [manifests/](manifests/README.md) (Kustomize infra, base, overlays) · [services/](services/README.md) (Go Connect RPC example services) · [harness/](harness/README.md) (Proxmox + Ceph test harness) · [tests/](tests/README.md) (unit, e2e, rolling HA tests) · [fuzz/](fuzz/README.md) (Atheris fuzz targets)

@@ -1,0 +1,26 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: example-pg
+  namespace: example-db
+spec:
+  backup:
+    # Retain 30 days of base backups + WAL segments for Point-in-Time Recovery (PITR).
+    retentionPolicy: "30d"
+    barmanObjectStore:
+      # Replace with your S3-compatible bucket and endpoint in a site overlay.
+      destinationPath: s3://mvc-pg-backups/example-pg
+      endpointURL: https://s3.us-east-1.amazonaws.com
+      s3Credentials:
+        accessKeyId:
+          name: example-pg-backup-s3
+          key: ACCESS_KEY_ID
+        secretAccessKey:
+          name: example-pg-backup-s3
+          key: ACCESS_SECRET_KEY
+      wal:
+        compression: gzip
+        maxParallel: 2
+      data:
+        compression: gzip
+        immediateCheckpoint: true

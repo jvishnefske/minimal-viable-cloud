@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Disaster recovery / Point-in-Time Recovery (PITR) bundle: bootstraps a fresh PostgreSQL
+# cluster (`example-pg-restored`) from an existing S3 barmanObjectStore backup.
+# Prerequisite: Secret `example-pg-backup-s3` in namespace `example-db` with read access
+# to the backup bucket. See docs/backup-recovery.md.
+resources:
+  - namespace.yaml
+  - cluster-restore.yaml
+  - verify-job.yaml
