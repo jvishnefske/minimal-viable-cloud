@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-db
+  labels:
+    # Deliberately NOT mesh-injected. PostgreSQL replication (5432), the instance manager's
+    # status/webhook port (8000) and the operator's direct pod connections are not plain
+    # HTTP, and a STRICT-mTLS sidecar breaks operator -> instance traffic. Application
+    # namespaces stay injected and reach the database through the `-rw` / `-ro` Services;
+    # add a PeerAuthentication `PERMISSIVE` (or a mesh-wide exception for this port) if the
+    # client namespace enforces STRICT mTLS towards non-mesh workloads.
+    istio-injection: disabled

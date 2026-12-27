@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# CloudNativePG operator, vendored unmodified from the upstream release manifest
+# https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v1.31.0/cnpg-1.31.0.yaml
+# (creates the `cnpg-system` namespace, CRDs, RBAC, webhooks and the controller Deployment).
+#
+# The CRDs exceed the 256 KiB client-side-apply annotation limit: apply with
+#   kubectl apply --server-side -k manifests/examples/cnpg-postgres/operator
+# (Flux Kustomizations use server-side apply by default).
+resources:
+  - cnpg-1.31.0.yaml
+images:
+  - name: ghcr.io/cloudnative-pg/cloudnative-pg
+    newName: ghcr.io/cloudnative-pg/cloudnative-pg
+    newTag: 1.31.0
+    digest: sha256:6ed63fb1eabc68487e1abdc5ca70973ccb8caced885f887a8953f0260ca9293e

@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Example HA PostgreSQL cluster managed by the CloudNativePG operator.
+# Apply AFTER the operator is Ready (the `Cluster` CRD must exist):
+#   kubectl apply --server-side -k manifests/examples/cnpg-postgres/operator
+#   kubectl -n cnpg-system rollout status deploy/cnpg-controller-manager
+#   kubectl apply -k manifests/examples/cnpg-postgres/cluster
+resources:
+  - namespace.yaml
+  - cluster.yaml
+  - client.yaml
