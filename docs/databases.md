@@ -24,6 +24,8 @@ MVC ships one worked database example: an HA PostgreSQL cluster run by the
 |---|---|
 | `operator/` | Upstream release manifest `cnpg-1.31.0.yaml`, vendored unmodified (CRDs, RBAC, webhooks, `cnpg-controller-manager`), controller image pinned by digest |
 | `cluster/` | `example-db` namespace, 3-instance `Cluster` (`example-pg`), and a `psql` smoke Job reading the generated Secret |
+| `backup/` | Kustomize overlay on `cluster/` adding S3 `barmanObjectStore` WAL archiving (30-day retention) and a daily `ScheduledBackup` |
+| `restore/` | Standalone DR / Point-in-Time Recovery (PITR) bundle bootstrapping `example-pg-restored` from S3 + a `psql` verification Job |
 
 ## Deploy
 
@@ -63,10 +65,10 @@ TLS to PostgreSQL itself, which CNPG enables by default with an operator-managed
 
 ## Backups and PITR
 
-Not enabled in the example (it needs an object store). Add `spec.backup.barmanObjectStore` plus a
-`ScheduledBackup`; see the
-[CNPG backup docs](https://cloudnative-pg.io/documentation/current/backup/). Without it, losing all
-PVCs loses the data: treat the example as non-durable until configured.
+Not enabled in the bare `cluster/` base (it requires an S3-compatible object store). Use the
+`backup/` overlay (`barmanObjectStore` + `ScheduledBackup`) and `restore/` PITR bundle documented in
+[docs/backup-recovery.md](backup-recovery.md). Without it, losing all PVCs loses the data: treat the
+bare `cluster/` example as non-durable until `backup/` is configured.
 
 ## Upgrading the operator
 

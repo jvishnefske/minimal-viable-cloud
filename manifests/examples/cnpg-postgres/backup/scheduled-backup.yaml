@@ -1,0 +1,13 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: example-pg-daily
+  namespace: example-db
+spec:
+  # 6-field robfig/cron schedule (sec min hour dom mon dow): daily at 03:00 UTC.
+  schedule: "0 0 3 * * *"
+  immediate: true
+  backupOwnerReference: self
+  method: barmanObjectStore
+  cluster:
+    name: example-pg
