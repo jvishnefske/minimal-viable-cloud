@@ -21,6 +21,37 @@ nix develop --command bash -c '
 
 Ready to boot your first 1-server cluster on Proxmox + Ceph? Follow [docs/getting-started.md](docs/getting-started.md).
 
+## Pre-Merge Cloud Status for Service Repos
+
+Any downstream service repo can get live **pre-merge Cloud Status** (workloads, Istio sidecar injection, `STRICT` mTLS, `istioctl analyze`, VirtualService routes, and HTTP probes through `mvc-ingressgateway`) posted as a Job Summary and sticky PR comment using this repo's GitHub Action:
+
+```yaml
+name: Cloud Status (pre-merge)
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  cloud-status:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jvishnefske/minimal-viable-cloud@main
+        with:
+          command: preview
+          manifests-path: flux/my-service
+          probe-hosts: app.example.com/health
+          write-summary: "true"
+          comment-on-pr: auto
+          # Optional: set keep-cluster: "true" if later steps hit ingress,
+          # or fail-on-error: "false" for visibility when workloads need out-of-band secrets.
+```
+
+You can also run `command: status` against an existing cluster or `command: validate` for offline-only checks — both emit Markdown summaries, sticky PR comments, and structured JSON/ingress outputs.
+
 ## Choose Your Deployment Size
 
 | Servers | Control Plane & HA Reality | Best For | Current IaC Status |

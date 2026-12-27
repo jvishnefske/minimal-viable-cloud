@@ -11,12 +11,14 @@ import pytest
 from typer.testing import CliRunner
 
 from minimal_viable_cloud.cli import app
+from minimal_viable_cloud.status import CLOUD_STATUS_MARKER
 from minimal_viable_cloud.validate import (
     check_gitless,
     check_istio_ports,
     check_namespace_injection,
     check_pinned_images,
     format_validation_report,
+    format_validation_report_markdown,
     validate_manifests,
 )
 
@@ -139,5 +141,16 @@ def test_cli_validate_json_and_text(tmp_path: Path) -> None:
     assert res_text.exit_code == 0
     assert "Summary: PASS" in res_text.output
 
+    md_out = tmp_path / "val.md"
+    res_md = RUNNER.invoke(app, ["validate", str(manifest), "--format", "markdown", "--markdown-out", str(md_out)])
+    assert res_md.exit_code == 0
+    assert res_md.output.startswith(CLOUD_STATUS_MARKER)
+    assert "✅ PASS" in res_md.output
+    assert md_out.read_text(encoding="utf-8") == res_md.output
+
     res_missing = RUNNER.invoke(app, ["validate", str(tmp_path / "nope"), "--json"])
     assert res_missing.exit_code == 1
+    bad_report = validate_manifests(tmp_path / "nope", istioctl_bin="")
+    bad_md = format_validation_report_markdown(bad_report, title="Check Failed")
+    assert "❌ FAIL" in bad_md
+    assert "### Errors" in bad_md
