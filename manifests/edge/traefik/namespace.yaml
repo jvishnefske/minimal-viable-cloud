@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: traefik-edge
+  labels:
+    # The edge is the TLS boundary and is not a mesh workload. It reaches the in-mesh ingress
+    # gateway over plain HTTP; the gateway listener is not subject to PeerAuthentication.
+    istio-injection: disabled

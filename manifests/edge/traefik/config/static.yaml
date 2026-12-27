@@ -1,0 +1,24 @@
+entryPoints:
+  web:
+    address: ":80"
+  websecure:
+    address: ":443"
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yaml
+    watch: true
+certificatesResolvers:
+  # Let's Encrypt STAGING by default (untrusted certs, no rate limits). Switch `caServer` to
+  # https://acme-v02.api.letsencrypt.org/directory and set `email` in an overlay for production.
+  le:
+    acme:
+      email: ""
+      storage: /data/acme.json
+      caServer: https://acme-staging-v02.api.letsencrypt.org/directory
+      tlsChallenge: {}      # TLS-ALPN-01 on :443 (needs L4 passthrough to this pod, no L7 proxy)
+      httpChallenge:        # HTTP-01 fallback on :80
+        entryPoint: web
+ping: {}
+accessLog: {}
+log:
+  level: INFO
