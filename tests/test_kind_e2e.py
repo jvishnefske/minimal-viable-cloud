@@ -224,7 +224,7 @@ def test_kind_flux_istio_observability_e2e(tmp_path: Path) -> None:
         [
             "kubectl",
             "-n",
-            "mvc",
+            "istio-system",
             "get",
             "peerauthentication",
             "mvc-strict-mtls",

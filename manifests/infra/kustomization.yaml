@@ -5,6 +5,7 @@ kind: Kustomization
 resources:
   - namespace.yaml
   - istio-mesh.yaml
+  - istio-gateway.yaml
   - tempo.yaml
   - prometheus.yaml
   - grafana.yaml

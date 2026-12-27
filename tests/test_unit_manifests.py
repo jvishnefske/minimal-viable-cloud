@@ -18,7 +18,7 @@ pytestmark = [
 ]
 
 APP_OVERLAYS = ["fedora-coreos", "fedora-coreos-ha", "nixos", "ubuntu-core"]
-INFRA_NAMES = {"tempo", "grafana", "prometheus"}
+INFRA_NAMES = {"tempo", "grafana", "prometheus", "mvc-ingressgateway"}
 
 
 def _render(path: str) -> list[dict[str, Any]]:
@@ -35,13 +35,17 @@ def _by_kind(docs: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
 def test_infra_has_istio_logging_metrics_tracing_and_otel() -> None:
     docs = _render("infra")
     (tel,) = _by_kind(docs, "Telemetry")
+    assert tel["metadata"]["namespace"] == "istio-system"
     assert tel["spec"]["accessLogging"][0]["providers"][0]["name"] == "envoy"
     assert tel["spec"]["metrics"][0]["providers"][0]["name"] == "prometheus"
     assert tel["spec"]["tracing"][0]["providers"][0]["name"] == "otel-tempo"
     names = {d["metadata"]["name"] for d in _by_kind(docs, "Deployment")}
     assert names == INFRA_NAMES
     assert _by_kind(docs, "Namespace")
-    assert _by_kind(docs, "PeerAuthentication")[0]["spec"]["mtls"]["mode"] == "STRICT"
+    assert _by_kind(docs, "Gateway")
+    (pa,) = _by_kind(docs, "PeerAuthentication")
+    assert pa["metadata"]["namespace"] == "istio-system"
+    assert pa["spec"]["mtls"]["mode"] == "STRICT"
 
 
 def test_infra_grafana_provisions_prometheus_and_dashboard() -> None:
