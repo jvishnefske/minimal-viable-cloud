@@ -16,6 +16,13 @@ from minimal_viable_cloud.bootstrap import (
     plan_cluster,
 )
 from minimal_viable_cloud.doctor import format_doctor_report, run_doctor
+from minimal_viable_cloud.status import (
+    DEFAULT_FLUX_NAMESPACE,
+    DEFAULT_INGRESS_NAMESPACE,
+    collect_cluster_status,
+    format_cluster_status,
+)
+from minimal_viable_cloud.validate import format_validation_report, validate_manifests
 
 OsOption = Literal["nixos", "fedora-coreos", "ubuntu-core"]
 
@@ -185,6 +192,66 @@ def bootstrap_cmd(
 
     for cmd in commands:
         typer.echo(cmd)
+
+
+@app.command("status")
+def status_cmd(
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output for automation/CI discovery."),
+    ] = False,
+    kubeconfig: Annotated[
+        Path | None,
+        typer.Option("--kubeconfig", help="Path to kubeconfig file (defaults to KUBECONFIG / ~/.kube/config)."),
+    ] = None,
+    namespace: Annotated[
+        str,
+        typer.Option("--namespace", help="Preferred namespace for the Istio ingress gateway Service."),
+    ] = DEFAULT_INGRESS_NAMESPACE,
+    flux_namespace: Annotated[
+        str,
+        typer.Option("--flux-namespace", help="Namespace containing Flux OCIRepository and Kustomization resources."),
+    ] = DEFAULT_FLUX_NAMESPACE,
+) -> None:
+    """Discover the live Istio ingress endpoint, Ready node IPs, and Flux reconciliation state."""
+    report = collect_cluster_status(
+        kubeconfig=kubeconfig,
+        namespace=namespace,
+        flux_namespace=flux_namespace,
+    )
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        typer.echo(format_cluster_status(report))
+
+    if not report.ok:
+        raise typer.Exit(code=1)
+
+
+@app.command("validate")
+def validate_cmd(
+    path: Annotated[
+        Path,
+        typer.Argument(help="Kustomize directory or rendered YAML file to validate against MVC/Istio contracts."),
+    ],
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+    require_istioctl: Annotated[
+        bool,
+        typer.Option("--require-istioctl", help="Fail if `istioctl` is not installed on PATH."),
+    ] = False,
+) -> None:
+    """Validate downstream manifests offline against MVC conventions and bundled mvc-infra."""
+    report = validate_manifests(path, require_istioctl=require_istioctl)
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        typer.echo(format_validation_report(report))
+
+    if not report.ok:
+        raise typer.Exit(code=1)
 
 
 @app.command("version")

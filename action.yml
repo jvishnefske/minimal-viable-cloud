@@ -1,0 +1,136 @@
+name: Minimal Viable Cloud (mvc)
+description: Run mvc preflight checks (`doctor`), offline manifest validation (`validate`), or live cluster discovery (`status`).
+
+inputs:
+  command:
+    description: "Subcommand to run: `status`, `doctor`, or `validate`."
+    required: false
+    default: status
+  manifests-path:
+    description: "Kustomize directory or YAML file to validate (`validate` only)."
+    required: false
+    default: ""
+  require-istioctl:
+    description: "Fail `validate` when `istioctl` is not on PATH."
+    required: false
+    default: "false"
+  version:
+    description: "Optional PyPI version of minimal-viable-cloud to run via `uvx --no-build`. Empty runs this action's checkout."
+    required: false
+    default: ""
+  kubeconfig:
+    description: "Optional kubeconfig path for `mvc status`."
+    required: false
+    default: ""
+  namespace:
+    description: "Preferred namespace for the Istio ingress gateway Service (`mvc status`)."
+    required: false
+    default: mvc
+  flux-namespace:
+    description: "Namespace containing Flux OCIRepository and Kustomization resources (`mvc status`)."
+    required: false
+    default: flux-system
+  fail-on-error:
+    description: "Fail the step when `mvc` exits non-zero (set false for best-effort discovery)."
+    required: false
+    default: "true"
+
+outputs:
+  ok:
+    description: "Whether the command reported healthy (`true` or `false`)."
+    value: ${{ steps.run.outputs.ok }}
+  json:
+    description: "Full JSON report emitted by `mvc <command> --json`."
+    value: ${{ steps.run.outputs.json }}
+  ingress-address:
+    description: "Primary reachable Istio ingress IP or hostname (`status` only)."
+    value: ${{ steps.run.outputs.ingress-address }}
+  ingress-port:
+    description: "Reachable HTTP port on the Istio ingress endpoint (`status` only)."
+    value: ${{ steps.run.outputs.ingress-port }}
+  ingress-url:
+    description: "Reachable HTTP base URL for the Istio ingress (`status` only)."
+    value: ${{ steps.run.outputs.ingress-url }}
+
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        MVC_CMD: ${{ inputs.command }}
+        MVC_MANIFESTS_PATH: ${{ inputs.manifests-path }}
+        MVC_REQUIRE_ISTIOCTL: ${{ inputs.require-istioctl }}
+        MVC_VERSION: ${{ inputs.version }}
+        MVC_KUBECONFIG: ${{ inputs.kubeconfig }}
+        MVC_NAMESPACE: ${{ inputs.namespace }}
+        MVC_FLUX_NAMESPACE: ${{ inputs.flux-namespace }}
+        MVC_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+      run: |
+        set -euo pipefail
+
+        args=()
+        case "$MVC_CMD" in
+          status)
+            args=(status --json --namespace "$MVC_NAMESPACE" --flux-namespace "$MVC_FLUX_NAMESPACE")
+            if [ -n "$MVC_KUBECONFIG" ]; then
+              args+=(--kubeconfig "$MVC_KUBECONFIG")
+            fi
+            ;;
+          doctor)
+            args=(doctor --json)
+            ;;
+          validate)
+            if [ -z "$MVC_MANIFESTS_PATH" ]; then
+              echo "manifests-path is required when command is 'validate'" >&2
+              exit 2
+            fi
+            args=(validate "$MVC_MANIFESTS_PATH" --json)
+            if [ "$MVC_REQUIRE_ISTIOCTL" = "true" ]; then
+              args+=(--require-istioctl)
+            fi
+            ;;
+          *)
+            echo "Unsupported command: $MVC_CMD (expected 'status', 'doctor', or 'validate')" >&2
+            exit 2
+            ;;
+        esac
+
+        if [ -n "$MVC_VERSION" ]; then
+          mvc_cmd=(uvx --no-build --from "minimal-viable-cloud==${MVC_VERSION}" mvc)
+        else
+          export PYTHONPATH="${ACTION_PATH}/src${PYTHONPATH:+:${PYTHONPATH}}"
+          mvc_cmd=(uv run --no-project --no-build --with 'typer>=0.12' --with 'pydantic>=2.0' --with 'pyyaml>=6.0' python -m minimal_viable_cloud)
+        fi
+
+        rc=0
+        out=$("${mvc_cmd[@]}" "${args[@]}") || rc=$?
+
+        ok="false"
+        ingress_address=""
+        ingress_port=""
+        ingress_url=""
+        if [ -n "$out" ] && jq -e . >/dev/null 2>&1 <<< "$out"; then
+          ok=$(jq -r '.ok // false' <<< "$out")
+          if [ "$MVC_CMD" = "status" ]; then
+            ingress_address=$(jq -r '.ingress.address // empty' <<< "$out")
+            ingress_port=$(jq -r '.ingress.reachable_port // empty' <<< "$out")
+            ingress_url=$(jq -r '.ingress.url // empty' <<< "$out")
+          fi
+        fi
+
+        {
+          echo "ok=${ok}"
+          echo "ingress-address=${ingress_address}"
+          echo "ingress-port=${ingress_port}"
+          echo "ingress-url=${ingress_url}"
+          echo "json<<MVC_JSON_EOF"
+          printf '%s\n' "$out"
+          echo "MVC_JSON_EOF"
+        } >> "$GITHUB_OUTPUT"
+
+        if [ "$rc" -ne 0 ] && [ "$MVC_FAIL_ON_ERROR" = "true" ]; then
+          printf '%s\n' "$out" >&2
+          exit "$rc"
+        fi

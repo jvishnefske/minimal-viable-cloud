@@ -13,7 +13,7 @@ from harness.rolling import _EtcdStability, parse_etcd_probe_output
 def test_istio_gateway_image_matches_pinned_istio_tag() -> None:
     operator = yaml.safe_load((MANIFESTS_DIR / "istio-operator.yaml").read_text(encoding="utf-8"))
     tag = str(operator["spec"]["tag"])
-    gateway = (MANIFESTS_DIR / "overlays" / "fedora-coreos-ha" / "istio-gateway.yaml").read_text(encoding="utf-8")
+    gateway = (MANIFESTS_DIR / "infra" / "istio-gateway.yaml").read_text(encoding="utf-8")
     images = [line.split("image:", 1)[1].strip() for line in gateway.splitlines() if "image:" in line]
     assert images == [f"{operator['spec']['hub']}/proxyv2:{tag}"]
 

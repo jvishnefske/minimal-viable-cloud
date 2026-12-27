@@ -307,7 +307,7 @@ def run_iac_e2e_test(
             [
                 "kubectl",
                 "-n",
-                "mvc",
+                "istio-system",
                 "get",
                 "peerauthentication",
                 "mvc-strict-mtls",

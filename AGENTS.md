@@ -93,7 +93,7 @@ Every gate below must pass before reporting a live cluster healthy:
 2. **Envoy sidecar injection (`2/2`) & `STRICT` mTLS:**
    ```bash
    kubectl -n mvc get pods -o wide
-   kubectl -n mvc get peerauthentication mvc-strict-mtls -o jsonpath='{.spec.mtls.mode}{"\n"}'
+   kubectl -n istio-system get peerauthentication mvc-strict-mtls -o jsonpath='{.spec.mtls.mode}{"\n"}'
    ```
    Expected: every workload pod reports `2/2 Running`; PeerAuthentication prints `STRICT`.
 3. **Live Istio mesh analysis:**
