@@ -20,6 +20,16 @@ DEFAULT_FLUX_PATH = "./"
 DEFAULT_HOSTNAME = "mvc-node"
 DEFAULT_AIRGAP_REGISTRY_PORT = 5000
 
+# Directory trees command-line and mvc.env file references may point into. Tests extend this tuple.
+ALLOWED_BASES: tuple[str, ...] = (
+    "/mnt",
+    "/media",
+    "/run",
+    "/persist",
+    "/etc/rancher",
+    "/var/lib/rancher",
+)
+
 VALID_ROLES = frozenset({"init", "join", "agent"})
 VALID_VERIFY_MODES = frozenset({"ignore", "cosign"})
 ALLOWED_KEYS = frozenset(
@@ -45,10 +55,10 @@ ALLOWED_KEYS = frozenset(
 )
 
 _HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
-_INTERVAL_RE = re.compile(r"^[1-9][0-9]*(s|m|h)$")
-_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+_INTERVAL_RE = re.compile(r"^[1-9]\d*[smh]$", re.ASCII)
+_TAG_RE = re.compile(r"^\w[A-Za-z0-9._-]{0,127}$", re.ASCII)
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_HOST_PORT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?$")
+_HOST_PORT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*(?::\d{1,5})?$", re.ASCII)
 _REPO_RE = re.compile(r"^[a-z0-9]+(?:[._/-][a-z0-9]+)*$")
 _SSH_KEY_PREFIXES = (
     "ssh-ed25519 ",
@@ -111,6 +121,36 @@ SERVER_COUNT=1
 
 class UsbConfigError(ValueError):
     """Raised when `mvc.env` contains invalid or inconsistent settings."""
+
+
+def _confine(requested: str | os.PathLike[str]) -> str:
+    """Resolve `requested` with `os.path.realpath` and require it to lie inside `ALLOWED_BASES`."""
+    real = os.path.realpath(requested)
+    for base in ALLOWED_BASES:
+        real_base = os.path.realpath(base)
+        if os.path.commonpath([real_base, real]) == real_base:
+            return real
+    raise UsbConfigError(f"Path {str(requested)!r} is outside the permitted locations: {', '.join(ALLOWED_BASES)}")
+
+
+def _write_file(requested: str | os.PathLike[str], text: str, mode: int = 0o640) -> str:
+    """Write `text` to a confined path, creating it with the restrictive `mode` (owner/group only)."""
+    real = _confine(requested)
+    os.makedirs(os.path.dirname(real), exist_ok=True)
+    fd = os.open(real, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        os.fchmod(fh.fileno(), mode)
+        fh.write(text)
+    return real
+
+
+def _read_file(requested: str | os.PathLike[str]) -> str | None:
+    """Read a confined text file, or return `None` when it does not exist as a regular file."""
+    real = _confine(requested)
+    if not os.path.isfile(real):
+        return None
+    with open(real, encoding="utf-8") as fh:
+        return fh.read()
 
 
 @dataclass(frozen=True)
@@ -237,11 +277,13 @@ def _resolve_config_file_ref(raw_path: str, key: str, config_dir: Path | None) -
     if "\n" in val or "\r" in val:
         raise UsbConfigError(f"{key} must be a single file path")
     p = Path(val)
-    if p.is_absolute():
-        return p
-    if ".." in p.parts:
-        raise UsbConfigError(f"{key} relative path must not contain '..': {val!r}")
-    return (config_dir / p) if config_dir is not None else p
+    if not p.is_absolute():
+        if ".." in p.parts:
+            raise UsbConfigError(f"{key} relative path must not contain '..': {val!r}")
+        if config_dir is None:
+            return p
+        p = config_dir / p
+    return Path(_confine(p))
 
 
 def _validate_ssh_key_line(line: str, source: str) -> str:
@@ -349,9 +391,10 @@ def parse_mvc_env(text: str, *, config_dir: Path | None = None) -> UsbBootConfig
     if raw.get("SSH_AUTHORIZED_KEY_FILE"):
         key_path = _resolve_config_file_ref(raw["SSH_AUTHORIZED_KEY_FILE"], "SSH_AUTHORIZED_KEY_FILE", config_dir)
         if config_dir is not None or key_path.is_absolute():
-            if not key_path.is_file():
+            key_text = _read_file(key_path)
+            if key_text is None:
                 raise UsbConfigError(f"SSH_AUTHORIZED_KEY_FILE not found: {key_path}")
-            for line in key_path.read_text(encoding="utf-8").splitlines():
+            for line in key_text.splitlines():
                 stripped = line.strip()
                 if stripped and not stripped.startswith("#"):
                     ssh_keys.append(_validate_ssh_key_line(stripped, f"SSH_AUTHORIZED_KEY_FILE ({key_path})"))
@@ -389,9 +432,10 @@ def parse_mvc_env(text: str, *, config_dir: Path | None = None) -> UsbBootConfig
 
 def load_mvc_env(path: Path) -> UsbBootConfig:
     """Read and validate `mvc.env` from disk."""
-    if not path.is_file():
+    text = _read_file(path)
+    if text is None:
         raise UsbConfigError(f"Configuration file not found: {path}")
-    return parse_mvc_env(path.read_text(encoding="utf-8"), config_dir=path.parent)
+    return parse_mvc_env(text, config_dir=Path(os.path.dirname(os.path.realpath(path))))
 
 
 def render_k3s_config(cfg: UsbBootConfig, *, token_path: str = "/persist/secrets/k3s-token") -> str:
@@ -526,6 +570,26 @@ def render_flux_manifests(
     return "\n---\n".join(docs) + "\n"
 
 
+def _write_token(cfg: UsbBootConfig, token_real: str) -> None:
+    """Install the k3s token (owner-only): copied from K3S_TOKEN_FILE, kept if present, else generated."""
+    if cfg.k3s_token_file is not None:
+        token_value = _read_file(cfg.k3s_token_file)
+        if token_value is None:
+            raise UsbConfigError(f"K3S_TOKEN_FILE does not exist: {cfg.k3s_token_file}")
+        if not token_value.strip():
+            raise UsbConfigError(f"K3S_TOKEN_FILE is empty: {cfg.k3s_token_file}")
+        _write_file(token_real, token_value.strip() + "\n", 0o600)
+    elif not os.path.isfile(token_real) or os.path.getsize(token_real) == 0:
+        _write_file(token_real, os.urandom(32).hex() + "\n", 0o600)
+
+
+def _write_ssh_keys(cfg: UsbBootConfig, keys_real: str) -> None:
+    if cfg.ssh_authorized_keys:
+        _write_file(keys_real, "\n".join(cfg.ssh_authorized_keys) + "\n")
+    elif os.path.exists(keys_real):
+        os.remove(keys_real)
+
+
 def apply_usb_config(
     env_path: Path,
     *,
@@ -539,66 +603,33 @@ def apply_usb_config(
 ) -> UsbBootConfig:
     """Validate `mvc.env` and write runtime config files for k3s, SSH, and Flux."""
     cfg = load_mvc_env(env_path)
-
-    token_out.parent.mkdir(parents=True, exist_ok=True)
-    if cfg.k3s_token_file is not None:
-        if not cfg.k3s_token_file.is_file():
-            raise UsbConfigError(f"K3S_TOKEN_FILE does not exist: {cfg.k3s_token_file}")
-        token_value = cfg.k3s_token_file.read_text(encoding="utf-8").strip()
-        if not token_value:
-            raise UsbConfigError(f"K3S_TOKEN_FILE is empty: {cfg.k3s_token_file}")
-        token_out.write_text(token_value + "\n", encoding="utf-8")
-        os.chmod(token_out, 0o600)
-    elif not token_out.is_file() or token_out.stat().st_size == 0:
-        token_out.write_text(os.urandom(32).hex() + "\n", encoding="utf-8")
-        os.chmod(token_out, 0o600)
-
-    ssh_keys_out.parent.mkdir(parents=True, exist_ok=True)
-    if cfg.ssh_authorized_keys:
-        ssh_keys_out.write_text("\n".join(cfg.ssh_authorized_keys) + "\n", encoding="utf-8")
-        os.chmod(ssh_keys_out, 0o644)
-    elif ssh_keys_out.exists():
-        ssh_keys_out.unlink()
-
-    k3s_config_out.parent.mkdir(parents=True, exist_ok=True)
-    k3s_config_out.write_text(render_k3s_config(cfg, token_path=str(token_out)), encoding="utf-8")
-
-    k3s_role_out.parent.mkdir(parents=True, exist_ok=True)
-    k3s_role_out.write_text(
+    token_real = _confine(token_out)
+    _write_token(cfg, token_real)
+    _write_ssh_keys(cfg, _confine(ssh_keys_out))
+    _write_file(k3s_config_out, render_k3s_config(cfg, token_path=token_real))
+    _write_file(
+        k3s_role_out,
         f"MVC_HOSTNAME={cfg.hostname}\n"
         f"MVC_K3S_ROLE={'agent' if cfg.server_role == 'agent' else 'server'}\n"
         f"MVC_AIRGAP_REGISTRY_PORT={cfg.airgap_registry_port}\n",
-        encoding="utf-8",
     )
-
     if cfg.server_role in {"init", "join"}:
-        flux_manifest_out.parent.mkdir(parents=True, exist_ok=True)
-        flux_manifest_out.write_text(
-            render_flux_manifests(cfg, local_registry_ip=local_registry_ip),
-            encoding="utf-8",
-        )
+        _write_file(flux_manifest_out, render_flux_manifests(cfg, local_registry_ip=local_registry_ip))
 
-    status_out.parent.mkdir(parents=True, exist_ok=True)
-    status_out.write_text(
-        json.dumps(
-            {
-                "config_file": str(env_path),
-                "flux_oci_url": cfg.flux_oci_url,
-                "flux_tag": cfg.flux_tag,
-                "flux_digest": cfg.flux_digest,
-                "flux_verify": cfg.flux_verify,
-                "flux_insecure": cfg.flux_insecure,
-                "hostname": cfg.hostname,
-                "server_role": cfg.server_role,
-                "server_count": cfg.server_count,
-                "ssh_keys_configured": len(cfg.ssh_authorized_keys),
-                "warnings": list(cfg.warnings),
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    status = {
+        "config_file": str(env_path),
+        "flux_oci_url": cfg.flux_oci_url,
+        "flux_tag": cfg.flux_tag,
+        "flux_digest": cfg.flux_digest,
+        "flux_verify": cfg.flux_verify,
+        "flux_insecure": cfg.flux_insecure,
+        "hostname": cfg.hostname,
+        "server_role": cfg.server_role,
+        "server_count": cfg.server_count,
+        "ssh_keys_configured": len(cfg.ssh_authorized_keys),
+        "warnings": list(cfg.warnings),
+    }
+    _write_file(status_out, json.dumps(status, indent=2) + "\n")
     return cfg
 
 

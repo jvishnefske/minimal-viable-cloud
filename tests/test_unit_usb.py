@@ -19,6 +19,13 @@ from minimal_viable_cloud import usb_airgap, usb_config
 pytestmark = pytest.mark.unit
 
 
+@pytest.fixture(autouse=True)
+def _allow_tmp_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Permit the per-test temp dir as a base for CLI-supplied paths (production bases are USB-image dirs)."""
+    monkeypatch.setattr(usb_airgap, "ALLOWED_BASES", (*usb_airgap.ALLOWED_BASES, str(tmp_path)))
+    monkeypatch.setattr(usb_config, "ALLOWED_BASES", (*usb_config.ALLOWED_BASES, str(tmp_path)))
+
+
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -510,3 +517,76 @@ def test_usb_config_agent_role_token_errors_and_stale_ssh_cleanup(tmp_path: Path
     assert not (out / "flux.yaml").exists()
     assert "MVC_K3S_ROLE=agent" in (out / "runtime.env").read_text(encoding="utf-8")
     assert yaml.safe_load((out / "config.yaml").read_text(encoding="utf-8"))["server"] == "https://10.0.0.1:6443"
+
+
+def test_cli_paths_outside_allowed_bases_are_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(usb_airgap, "ALLOWED_BASES", ("/run",))
+    monkeypatch.setattr(usb_config, "ALLOWED_BASES", ("/run",))
+    env_file = tmp_path / "mvc.env"
+    env_file.write_text("FLUX_OCI_URL=oci://ghcr.io/example/app:v1\n", encoding="utf-8")
+
+    with pytest.raises(usb_config.UsbConfigError, match="outside the permitted"):
+        usb_config.load_mvc_env(env_file)
+    assert usb_config.main(["validate", str(env_file)]) == 1
+    with pytest.raises(usb_airgap.AirgapVerificationError, match="outside the permitted"):
+        usb_airgap.confine_path(tmp_path / ".." / "etc" / "passwd")
+    assert usb_airgap.main(["stage", "--status-out", str(tmp_path / "status.json")]) == 1
+
+
+def test_config_file_refs_cannot_escape_allowed_bases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(usb_config, "ALLOWED_BASES", (str(tmp_path / "data"),))
+    (tmp_path / "data").mkdir()
+    base = "FLUX_OCI_URL=oci://ghcr.io/example/app:v1\n"
+    with pytest.raises(usb_config.UsbConfigError, match="outside the permitted"):
+        usb_config.parse_mvc_env(base + "SSH_AUTHORIZED_KEY_FILE=/etc/passwd\n", config_dir=tmp_path / "data")
+    with pytest.raises(usb_config.UsbConfigError, match="outside the permitted"):
+        usb_config.parse_mvc_env(base + "K3S_TOKEN_FILE=/etc/shadow\n", config_dir=tmp_path / "data")
+
+
+def test_written_runtime_files_are_not_world_accessible(tmp_path: Path) -> None:
+    env_file = tmp_path / "mvc.env"
+    env_file.write_text(
+        "FLUX_OCI_URL=oci://ghcr.io/example/app:v1\n"
+        "SSH_AUTHORIZED_KEY=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForUnitTestingOnly12345 a@b\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    usb_config.apply_usb_config(
+        env_file,
+        k3s_config_out=out / "config.yaml",
+        k3s_role_out=out / "runtime.env",
+        token_out=out / "token",
+        ssh_keys_out=out / "authorized_keys",
+        flux_manifest_out=out / "flux.yaml",
+        status_out=out / "status.json",
+    )
+    for produced in out.iterdir():
+        assert produced.stat().st_mode & 0o027 == 0, produced.name
+    assert (out / "token").stat().st_mode & 0o777 == 0o600
+
+
+def test_registry_responses_are_nosniff_json_and_do_not_reflect_input(tmp_path: Path) -> None:
+    repo = tmp_path / "oci" / "mvc-app"
+    _make_oci_layout(repo)
+    server = usb_airgap.make_oci_registry_server(tmp_path / "oci", host="127.0.0.1", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        for url in (
+            f"{base}/v2/nope/tags/list",
+            f"{base}/v2/mvc-app/manifests/%3Cscript%3E",
+            f"{base}/v2/%3Cscript%3E",
+        ):
+            with pytest.raises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(url)
+            assert err.value.headers["Content-Type"] == "application/json"
+            assert err.value.headers["X-Content-Type-Options"] == "nosniff"
+            assert b"script" not in err.value.read()
+        with urllib.request.urlopen(f"{base}/v2/mvc-app/tags/list") as resp:
+            assert resp.headers["X-Content-Type-Options"] == "nosniff"
+            assert json.loads(resp.read()) == {"name": "mvc-app", "tags": ["v0.1.0"]}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

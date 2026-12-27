@@ -442,6 +442,20 @@ def _prepare_bundle(bundle_dir: Path, *, skip_pve: bool, rebuild_nixos: bool) ->
 USB_SUBDIRS = ("k3s", "manifests", "oci-images", "oci")
 
 
+def _copy_usb_subdir(src_sub: Path, dst_sub: Path, sub: str, sha256_map: dict[str, str]) -> None:
+    dst_sub.mkdir(parents=True, exist_ok=True)
+    for item in sorted(src_sub.rglob("*")):
+        if not item.is_file() or item.name.endswith(".part"):
+            continue
+        rel_in_sub = item.relative_to(src_sub)
+        target_file = dst_sub / rel_in_sub
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(item, target_file)
+        if sub == "k3s" and item.name in CHECKSUM_EXCLUDES:
+            continue
+        sha256_map[f"{sub}/{rel_in_sub.as_posix()}"] = _sha256_file(target_file)
+
+
 def export_usb_bundle(bundle_dir: Path, usb_target: Path) -> Path:
     """Copy the minimal USB airgap subset from `bundle_dir` to `usb_target` with a fresh SHA-256 manifest.
 
@@ -454,20 +468,8 @@ def export_usb_bundle(bundle_dir: Path, usb_target: Path) -> Path:
 
     for sub in USB_SUBDIRS:
         src_sub = bundle_dir / sub
-        if not src_sub.is_dir():
-            continue
-        dst_sub = dest / sub
-        dst_sub.mkdir(parents=True, exist_ok=True)
-        for item in sorted(src_sub.rglob("*")):
-            if not item.is_file() or item.name.endswith(".part"):
-                continue
-            rel_in_sub = item.relative_to(src_sub)
-            target_file = dst_sub / rel_in_sub
-            target_file.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, target_file)
-            if sub == "k3s" and item.name in CHECKSUM_EXCLUDES:
-                continue
-            sha256_map[f"{sub}/{rel_in_sub.as_posix()}"] = _sha256_file(target_file)
+        if src_sub.is_dir():
+            _copy_usb_subdir(src_sub, dest / sub, sub, sha256_map)
 
     k3s_ver = dest / "k3s" / "version.txt"
     usb_manifest = {
@@ -503,17 +505,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     bundle_dir = args.bundle_dir or cfg.BUNDLE_DIR
     if args.usb is not None:
         export_usb_bundle(bundle_dir, args.usb)
-        return 0
-    manifest_out = args.manifest_out or (bundle_dir / "bundle-manifest.json")
-    refs = (
-        discover_remote_image_refs(bundle_dir)
-        if args.manifest_only
-        else _prepare_bundle(bundle_dir, skip_pve=args.skip_pve, rebuild_nixos=args.rebuild_nixos)
-    )
-    manifest_out.write_text(
-        json.dumps(build_manifest(bundle_dir, remote_image_refs=refs), indent=2) + "\n", encoding="utf-8"
-    )
-    log.info("Airgap bundle manifest ready -> %s", manifest_out)
+    else:
+        manifest_out = args.manifest_out or (bundle_dir / "bundle-manifest.json")
+        refs = (
+            discover_remote_image_refs(bundle_dir)
+            if args.manifest_only
+            else _prepare_bundle(bundle_dir, skip_pve=args.skip_pve, rebuild_nixos=args.rebuild_nixos)
+        )
+        manifest_out.write_text(
+            json.dumps(build_manifest(bundle_dir, remote_image_refs=refs), indent=2) + "\n", encoding="utf-8"
+        )
+        log.info("Airgap bundle manifest ready -> %s", manifest_out)
     return 0
 
 

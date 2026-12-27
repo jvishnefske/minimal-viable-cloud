@@ -490,6 +490,11 @@ in
         --flux-manifest-out /var/lib/rancher/k3s/server/manifests/30-mvc-flux-source.yaml \
         --status-out /run/mvc-usb/status.json
 
+      # authorized_keys is written mode 0640 (root:root); let the login user's group read it for sshd.
+      if [ -f /persist/ssh/authorized_keys ]; then
+        chgrp users /persist/ssh/authorized_keys
+      fi
+
       # shellcheck disable=SC1091
       source /run/mvc-usb/runtime.env
       if [ -n "''${MVC_HOSTNAME:-}" ]; then
