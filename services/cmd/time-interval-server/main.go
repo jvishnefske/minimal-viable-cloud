@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -93,6 +95,13 @@ func (s *intervalServer) GetInterval(
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if err := run(ctx); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// run serves the interval service until ctx is done; the configuration comes from the environment.
+func run(ctx context.Context) error {
 
 	osDistro := os.Getenv("OS_DISTRO")
 	if osDistro == "" {
@@ -105,7 +114,7 @@ func main() {
 
 	shutdown, err := telemetry.InitTracer(ctx, serviceName)
 	if err != nil {
-		log.Fatalf("init tracer: %v", err)
+		return fmt.Errorf("init tracer: %w", err)
 	}
 	defer func() {
 		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -115,7 +124,7 @@ func main() {
 
 	otelInterceptor, err := otelconnect.NewInterceptor(otelconnect.WithTrustRemote())
 	if err != nil {
-		log.Fatalf("otelconnect interceptor: %v", err)
+		return fmt.Errorf("otelconnect interceptor: %w", err)
 	}
 
 	timeServerURL, err := serviceurl.FromEnv(serviceurl.Spec{
@@ -125,7 +134,7 @@ func main() {
 		DefaultAddr:  "time-server:8080",
 	})
 	if err != nil {
-		log.Fatalf("resolve time-server address: %v", err)
+		return fmt.Errorf("resolve time-server address: %w", err)
 	}
 
 	timeClient := timev1connect.NewTimeServiceClient(
@@ -157,8 +166,12 @@ func main() {
 		addr = ":8081"
 	}
 
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+
 	srv := &http.Server{
-		Addr:    addr,
 		Handler: h2c.NewHandler(mux, &http2.Server{}),
 	}
 
@@ -170,8 +183,9 @@ func main() {
 	}()
 
 	log.Printf("time-interval-server (%s) listening on %s -> time-server %s",
-		serviceName, addr, timeServerURL)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("serve: %v", err)
+		serviceName, ln.Addr(), timeServerURL)
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("serve: %w", err)
 	}
+	return nil
 }

@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -51,7 +54,13 @@ func (s *timeServer) GetTime(
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if err := run(ctx); err != nil {
+		log.Fatal(err)
+	}
+}
 
+// run serves the time service until ctx is done; the configuration comes from the environment.
+func run(ctx context.Context) error {
 	osDistro := os.Getenv("OS_DISTRO")
 	if osDistro == "" {
 		osDistro = "unknown"
@@ -63,7 +72,7 @@ func main() {
 
 	shutdown, err := telemetry.InitTracer(ctx, serviceName)
 	if err != nil {
-		log.Fatalf("init tracer: %v", err)
+		return fmt.Errorf("init tracer: %w", err)
 	}
 	defer func() {
 		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -73,7 +82,7 @@ func main() {
 
 	otelInterceptor, err := otelconnect.NewInterceptor(otelconnect.WithTrustRemote())
 	if err != nil {
-		log.Fatalf("otelconnect interceptor: %v", err)
+		return fmt.Errorf("otelconnect interceptor: %w", err)
 	}
 
 	hostname, _ := os.Hostname()
@@ -94,9 +103,12 @@ func main() {
 	if addr == "" {
 		addr = ":8080"
 	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
 
 	srv := &http.Server{
-		Addr:    addr,
 		Handler: h2c.NewHandler(mux, &http2.Server{}),
 	}
 
@@ -107,8 +119,9 @@ func main() {
 		_ = srv.Shutdown(shCtx)
 	}()
 
-	log.Printf("time-server (%s) listening on %s", serviceName, addr)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("serve: %v", err)
+	log.Printf("time-server (%s) listening on %s", serviceName, ln.Addr())
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("serve: %w", err)
 	}
+	return nil
 }

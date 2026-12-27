@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -44,6 +45,14 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if err := run(ctx, *once, os.Stdout); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// run calls GetInterval once (printing the JSON result to out) or, unless once, polls it
+// until ctx is done. The configuration comes from the environment.
+func run(ctx context.Context, once bool, out io.Writer) error {
 
 	osDistro := os.Getenv("OS_DISTRO")
 	if osDistro == "" {
@@ -56,7 +65,7 @@ func main() {
 
 	shutdown, err := telemetry.InitTracer(ctx, serviceName)
 	if err != nil {
-		log.Fatalf("init tracer: %v", err)
+		return fmt.Errorf("init tracer: %w", err)
 	}
 	defer func() {
 		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -66,7 +75,7 @@ func main() {
 
 	otelInterceptor, err := otelconnect.NewInterceptor()
 	if err != nil {
-		log.Fatalf("otelconnect interceptor: %v", err)
+		return fmt.Errorf("otelconnect interceptor: %w", err)
 	}
 
 	intervalServerURL, err := serviceurl.FromEnv(serviceurl.Spec{
@@ -76,7 +85,7 @@ func main() {
 		DefaultAddr:  "time-interval-server:8081",
 	})
 	if err != nil {
-		log.Fatalf("resolve time-interval-server address: %v", err)
+		return fmt.Errorf("resolve time-interval-server address: %w", err)
 	}
 
 	client := intervalv1connect.NewTimeIntervalServiceClient(
@@ -126,14 +135,14 @@ func main() {
 		return result, nil
 	}
 
-	if *once {
+	if once {
 		res, err := callOnce()
 		if err != nil {
-			log.Fatalf("GetInterval error: %v", err)
+			return fmt.Errorf("GetInterval error: %w", err)
 		}
 		b, _ := json.Marshal(res)
-		fmt.Println(string(b))
-		return
+		_, err = fmt.Fprintln(out, string(b))
+		return err
 	}
 
 	log.Printf("time-interval-client (%s) polling %s every %dms", serviceName, intervalServerURL, pollMs)
@@ -149,7 +158,7 @@ func main() {
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-ticker.C:
 			if res, err := callOnce(); err != nil {
 				log.Printf("GetInterval error: %v", err)
