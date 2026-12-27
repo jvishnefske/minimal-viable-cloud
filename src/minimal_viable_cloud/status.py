@@ -7,6 +7,7 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlunsplit
 
 from pydantic import BaseModel, Field
 
@@ -140,12 +141,41 @@ def _pick_ingress_service(items: list[dict[str, Any]], preferred_namespace: str)
     return min(valid, key=_rank)
 
 
-def _format_http_url(address: str | None, port: int | None) -> str | None:
+def _format_endpoint_url(address: str | None, port: int | None) -> str | None:
     if not address or not port:
         return None
-    if port == 80:
-        return f"http://{address}"
-    return f"http://{address}:{port}"
+    scheme = "https" if port == 443 else "http"
+    default_port = 443 if scheme == "https" else 80
+    netloc = address if port == default_port else f"{address}:{port}"
+    return urlunsplit((scheme, netloc, "", "", ""))
+
+
+def _loadbalancer_addresses(svc: dict[str, Any]) -> list[str]:
+    entries = ((svc.get("status") or {}).get("loadBalancer") or {}).get("ingress") or []
+    return [
+        str(entry.get("ip") or entry.get("hostname"))
+        for entry in entries
+        if isinstance(entry, dict) and (entry.get("ip") or entry.get("hostname"))
+    ]
+
+
+def _resolve_ingress_addresses(
+    svc: dict[str, Any],
+    spec: dict[str, Any],
+    *,
+    svc_type: str,
+    port_num: int,
+    node_port: int | None,
+    ready_node_ips: list[str],
+) -> tuple[list[str], int | None]:
+    lb_addrs = _loadbalancer_addresses(svc) if svc_type == "LoadBalancer" else []
+    if lb_addrs:
+        return lb_addrs, port_num
+    if node_port is not None:
+        return list(ready_node_ips), node_port
+    cluster_ip = spec.get("clusterIP")
+    addrs = [cluster_ip] if isinstance(cluster_ip, str) and cluster_ip not in ("", "None") else []
+    return addrs, port_num
 
 
 def extract_ingress_endpoint(
@@ -169,25 +199,14 @@ def extract_ingress_endpoint(
     svc_type = str(spec.get("type") or "ClusterIP")
     port_num: int = http_port["port"]
     node_port = http_port.get("nodePort") if isinstance(http_port.get("nodePort"), int) else None
-
-    lb_entries = ((svc.get("status") or {}).get("loadBalancer") or {}).get("ingress") or []
-    lb_addrs = [
-        str(entry.get("ip") or entry.get("hostname"))
-        for entry in lb_entries
-        if isinstance(entry, dict) and (entry.get("ip") or entry.get("hostname"))
-    ]
-
-    if svc_type == "LoadBalancer" and lb_addrs:
-        addresses = lb_addrs
-        reachable_port: int | None = port_num
-    elif node_port is not None:
-        addresses = list(ready_node_ips)
-        reachable_port = node_port
-    else:
-        cluster_ip = spec.get("clusterIP")
-        addresses = [cluster_ip] if isinstance(cluster_ip, str) and cluster_ip not in ("", "None") else []
-        reachable_port = port_num
-
+    addresses, reachable_port = _resolve_ingress_addresses(
+        svc,
+        spec,
+        svc_type=svc_type,
+        port_num=port_num,
+        node_port=node_port,
+        ready_node_ips=ready_node_ips,
+    )
     primary_addr = addresses[0] if addresses else None
     return IngressEndpoint(
         namespace=str(meta.get("namespace") or ""),
@@ -198,7 +217,7 @@ def extract_ingress_endpoint(
         addresses=addresses,
         address=primary_addr,
         reachable_port=reachable_port,
-        url=_format_http_url(primary_addr, reachable_port),
+        url=_format_endpoint_url(primary_addr, reachable_port),
     )
 
 

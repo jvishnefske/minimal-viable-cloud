@@ -19,6 +19,7 @@ CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 
 _WORKLOAD_KINDS = frozenset({"Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"})
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease", "flux-system", "istio-system"})
+_UNNAMED = "<unnamed>"
 
 
 class ValidationCheck(BaseModel):
@@ -79,7 +80,7 @@ def _is_image_pinned(image: str) -> bool:
 
 def check_gitless(docs: list[dict[str, Any]]) -> ValidationCheck:
     """Reject Flux GitRepository resources to enforce gitless OCI delivery."""
-    bad = [str((d.get("metadata") or {}).get("name") or "<unnamed>") for d in docs if d.get("kind") == "GitRepository"]
+    bad = [str((d.get("metadata") or {}).get("name") or _UNNAMED) for d in docs if d.get("kind") == "GitRepository"]
     if bad:
         return ValidationCheck(
             name="gitless",
@@ -95,7 +96,7 @@ def check_pinned_images(docs: list[dict[str, Any]]) -> ValidationCheck:
     for doc in docs:
         if doc.get("kind") not in _WORKLOAD_KINDS:
             continue
-        workload = f"{doc['kind']}/{(doc.get('metadata') or {}).get('name', '<unnamed>')}"
+        workload = f"{doc['kind']}/{(doc.get('metadata') or {}).get('name', _UNNAMED)}"
         for container in _extract_containers(doc):
             image = str(container.get("image") or "").strip()
             if not image or not _is_image_pinned(image):
@@ -109,24 +110,25 @@ def check_pinned_images(docs: list[dict[str, Any]]) -> ValidationCheck:
     return ValidationCheck(name="pinned-images", status="OK", detail="All workload images are pinned")
 
 
+def _invalid_service_ports(doc: dict[str, Any]) -> list[str]:
+    svc_name = str((doc.get("metadata") or {}).get("name") or _UNNAMED)
+    bad: list[str] = []
+    for port in (doc.get("spec") or {}).get("ports") or []:
+        if not isinstance(port, dict):
+            continue
+        pname = str(port.get("name") or "")
+        pnum = port.get("port")
+        if not (pname == "http" or pname.startswith("http") or pnum == 80):
+            continue
+        valid_name = pname == "http" or pname.startswith("http-")
+        if not valid_name or port.get("appProtocol") != "http":
+            bad.append(f"Service/{svc_name} port {pnum} (name={pname!r}, appProtocol={port.get('appProtocol')!r})")
+    return bad
+
+
 def check_istio_ports(docs: list[dict[str, Any]]) -> ValidationCheck:
     """Verify HTTP Service ports declare `http`/`http-*` names and `appProtocol: http`."""
-    bad: list[str] = []
-    for doc in docs:
-        if doc.get("kind") != "Service":
-            continue
-        svc_name = str((doc.get("metadata") or {}).get("name") or "<unnamed>")
-        for port in (doc.get("spec") or {}).get("ports") or []:
-            if not isinstance(port, dict):
-                continue
-            pname = str(port.get("name") or "")
-            pnum = port.get("port")
-            is_http = pname == "http" or pname.startswith("http") or pnum == 80
-            if not is_http:
-                continue
-            valid_name = pname == "http" or pname.startswith("http-")
-            if not valid_name or port.get("appProtocol") != "http":
-                bad.append(f"Service/{svc_name} port {pnum} (name={pname!r}, appProtocol={port.get('appProtocol')!r})")
+    bad = [item for doc in docs if doc.get("kind") == "Service" for item in _invalid_service_ports(doc)]
     if bad:
         return ValidationCheck(
             name="istio-ports",
@@ -143,7 +145,7 @@ def check_namespace_injection(docs: list[dict[str, Any]]) -> ValidationCheck:
         if doc.get("kind") != "Namespace":
             continue
         meta = doc.get("metadata") or {}
-        name = str(meta.get("name") or "<unnamed>")
+        name = str(meta.get("name") or _UNNAMED)
         if name in _SYSTEM_NAMESPACES:
             continue
         labels = meta.get("labels") or {}
