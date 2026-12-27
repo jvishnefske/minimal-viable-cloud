@@ -1,0 +1,73 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: preview-smoke
+  labels:
+    istio-injection: enabled
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smoke-web
+  namespace: preview-smoke
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: smoke-web
+  template:
+    metadata:
+      labels:
+        app: smoke-web
+    spec:
+      containers:
+        - name: smoke-web
+          image: ghcr.io/jvishnefske/mirror/grafana/grafana:11.3.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: GF_AUTH_ANONYMOUS_ENABLED
+              value: "true"
+            - name: GF_ANALYTICS_REPORTING_ENABLED
+              value: "false"
+            - name: GF_ANALYTICS_CHECK_FOR_UPDATES
+              value: "false"
+          ports:
+            - name: http-web
+              containerPort: 3000
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            initialDelaySeconds: 3
+            periodSeconds: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: smoke-web
+  namespace: preview-smoke
+spec:
+  selector:
+    app: smoke-web
+  ports:
+    - name: http-web
+      appProtocol: http
+      port: 3000
+      targetPort: 3000
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: smoke-web
+  namespace: preview-smoke
+spec:
+  hosts:
+    - smoke.preview.local
+  gateways:
+    - mvc/mvc-gateway
+  http:
+    - route:
+        - destination:
+            host: smoke-web.preview-smoke.svc.cluster.local
+            port:
+              number: 3000

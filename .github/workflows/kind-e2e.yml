@@ -222,6 +222,30 @@ jobs:
           set -euo pipefail
           .venv/bin/pytest -m kind
 
+      - name: Verify mvc action status against live kind cluster
+        id: mvc-status
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
+        uses: ./
+        with:
+          command: status
+          analyze: "true"
+          write-summary: "true"
+          comment-on-pr: "false"
+          comment-title: "MVC Kind E2E Live Cluster Status"
+
+      - name: Assert mvc action status outputs
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
+        env:
+          MVC_OK: ${{ steps.mvc-status.outputs.ok }}
+          MVC_INGRESS_URL: ${{ steps.mvc-status.outputs.ingress-url }}
+          MVC_MD_FILE: ${{ steps.mvc-status.outputs.markdown-file }}
+        run: |
+          set -euo pipefail
+          test "$MVC_OK" = "true"
+          test -n "$MVC_INGRESS_URL"
+          test -s "$MVC_MD_FILE"
+          cat "$MVC_MD_FILE"
+
       - name: Collect cluster diagnostics on failure
         if: ${{ failure() && steps.fork-guard.outcome == 'skipped' }}
         run: |
@@ -240,3 +264,42 @@ jobs:
       - name: Delete kind cluster
         if: ${{ always() && steps.fork-guard.outcome == 'skipped' }}
         run: kind delete cluster --name "$KIND_CLUSTER_NAME" || true
+
+  action-preview:
+    needs: [mirror]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Run pre-merge Cloud Status preview
+        id: mvc-preview
+        uses: ./
+        with:
+          command: preview
+          manifests-path: manifests/preview-smoke
+          probe-hosts: smoke.preview.local/api/health
+          write-summary: "true"
+          comment-on-pr: auto
+          comment-title: "MVC Cloud Status (pre-merge)"
+
+      - name: Assert preview action outputs
+        env:
+          MVC_OK: ${{ steps.mvc-preview.outputs.ok }}
+          MVC_INGRESS_URL: ${{ steps.mvc-preview.outputs.ingress-url }}
+          MVC_MD_FILE: ${{ steps.mvc-preview.outputs.markdown-file }}
+        run: |
+          set -euo pipefail
+          test "$MVC_OK" = "true"
+          test -n "$MVC_INGRESS_URL"
+          test -s "$MVC_MD_FILE"
+          cat "$MVC_MD_FILE"

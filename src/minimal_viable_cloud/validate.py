@@ -12,7 +12,10 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, Field
 
+from minimal_viable_cloud.status import CLOUD_STATUS_MARKER
 from minimal_viable_cloud.templates import get_templates_root
+
+DEFAULT_VALIDATE_TITLE = "MVC Manifest Validation"
 
 CheckStatus = Literal["OK", "FAIL", "SKIP"]
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
@@ -274,3 +277,31 @@ def format_validation_report(report: ValidationReport) -> str:
         lines.append(f"{tag:<6} {item.name:<18} {item.detail}")
     lines.append(f"Summary: {'PASS' if report.ok else 'FAIL'} ({len(report.checks)} checks)")
     return "\n".join(lines)
+
+
+def _md_escape(value: str) -> str:
+    return value.replace("|", "\\|").replace("\n", " ").strip()
+
+
+def format_validation_report_markdown(report: ValidationReport, *, title: str = DEFAULT_VALIDATE_TITLE) -> str:
+    """Render `ValidationReport` as GitHub-flavored Markdown with a sticky PR comment marker."""
+    badge = "✅ PASS" if report.ok else "❌ FAIL"
+    icon_map = {"OK": "✅ OK", "FAIL": "❌ FAIL", "SKIP": "⏭️ SKIP"}
+    lines = [
+        CLOUD_STATUS_MARKER,
+        f"## {title}",
+        "",
+        f"**Status:** {badge}",
+        "",
+        f"- **Path:** `{_md_escape(report.path)}`",
+        f"- **Documents:** {report.document_count}",
+        "",
+        "| Check | Status | Detail |",
+        "|---|---|---|",
+    ]
+    for item in report.checks:
+        lines.append(f"| `{_md_escape(item.name)}` | {icon_map[item.status]} | {_md_escape(item.detail)} |")
+    if report.errors:
+        lines.extend(["", "### Errors", ""])
+        lines.extend(f"- {_md_escape(err)}" for err in report.errors)
+    return "\n".join(lines).rstrip() + "\n"

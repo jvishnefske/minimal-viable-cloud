@@ -1,13 +1,13 @@
 name: Minimal Viable Cloud (mvc)
-description: Run mvc preflight checks (`doctor`), offline manifest validation (`validate`), or live cluster discovery (`status`).
+description: Run mvc preflight checks (`doctor`), offline validation (`validate`), live cluster status (`status`), or ephemeral pre-merge preview (`preview`).
 
 inputs:
   command:
-    description: "Subcommand to run: `status`, `doctor`, or `validate`."
+    description: "Subcommand to run: `status`, `doctor`, `validate`, or `preview`."
     required: false
     default: status
   manifests-path:
-    description: "Kustomize directory or YAML file to validate (`validate` only)."
+    description: "Kustomize directory or YAML file to validate or preview (`validate` and `preview`)."
     required: false
     default: ""
   require-istioctl:
@@ -30,8 +30,60 @@ inputs:
     description: "Namespace containing Flux OCIRepository and Kustomization resources (`mvc status`)."
     required: false
     default: flux-system
+  workload-namespace:
+    description: "Optional comma-separated namespace(s) to inspect for workloads (`status` and `preview`; auto-detected in `preview` if omitted)."
+    required: false
+    default: ""
+  analyze:
+    description: "Run live `istioctl analyze --all-namespaces` during `mvc status`."
+    required: false
+    default: "false"
+  allow-missing-flux:
+    description: "Do not fail `mvc status` when Flux CRDs are not installed."
+    required: false
+    default: "false"
+  probe-hosts:
+    description: "Comma- or newline-separated Istio service hosts or URLs to probe through ingress (`status` and `preview`)."
+    required: false
+    default: ""
+  probe-file:
+    description: "Optional TSV file (`name<TAB>url`) of routes to probe through ingress (`status` and `preview`)."
+    required: false
+    default: ""
+  include-observability:
+    description: "Install full `manifests/infra` observability stack during `preview` (default false installs fast core mesh + ingress)."
+    required: false
+    default: "false"
+  wait-timeout:
+    description: "Max wait timeout per workload rollout during `preview` (e.g. `180s`)."
+    required: false
+    default: "180s"
+  keep-cluster:
+    description: "Leave the ephemeral `kind` cluster running after `preview` so later steps can hit ingress."
+    required: false
+    default: "false"
+  cluster-name:
+    description: "Name of the ephemeral `kind` cluster created by `preview`."
+    required: false
+    default: mvc-preview
+  comment-title:
+    description: "Heading title for the rendered Markdown Cloud Status report."
+    required: false
+    default: "MVC Cloud Status (pre-merge)"
+  write-summary:
+    description: "Write the Markdown Cloud Status / Validation report to `$GITHUB_STEP_SUMMARY`."
+    required: false
+    default: "true"
+  comment-on-pr:
+    description: "Create or update a sticky PR comment (`auto`, `true`, or `false`)."
+    required: false
+    default: auto
+  github-token:
+    description: "GitHub token used to create or update the sticky PR comment."
+    required: false
+    default: ${{ github.token }}
   fail-on-error:
-    description: "Fail the step when `mvc` exits non-zero (set false for best-effort discovery)."
+    description: "Fail the step when `mvc` exits non-zero (set false for visibility-only pre-merge checks)."
     required: false
     default: "true"
 
@@ -43,14 +95,17 @@ outputs:
     description: "Full JSON report emitted by `mvc <command> --json`."
     value: ${{ steps.run.outputs.json }}
   ingress-address:
-    description: "Primary reachable Istio ingress IP or hostname (`status` only)."
+    description: "Primary reachable Istio ingress IP or hostname (`status` and `preview`)."
     value: ${{ steps.run.outputs.ingress-address }}
   ingress-port:
-    description: "Reachable HTTP port on the Istio ingress endpoint (`status` only)."
+    description: "Reachable HTTP port on the Istio ingress endpoint (`status` and `preview`)."
     value: ${{ steps.run.outputs.ingress-port }}
   ingress-url:
-    description: "Reachable HTTP base URL for the Istio ingress (`status` only)."
+    description: "Reachable HTTP base URL for the Istio ingress (`status` and `preview`)."
     value: ${{ steps.run.outputs.ingress-url }}
+  markdown-file:
+    description: "Path to the generated Markdown report file in `$RUNNER_TEMP`."
+    value: ${{ steps.run.outputs.markdown-file }}
 
 runs:
   using: composite
@@ -66,16 +121,48 @@ runs:
         MVC_KUBECONFIG: ${{ inputs.kubeconfig }}
         MVC_NAMESPACE: ${{ inputs.namespace }}
         MVC_FLUX_NAMESPACE: ${{ inputs.flux-namespace }}
+        MVC_WORKLOAD_NAMESPACE: ${{ inputs.workload-namespace }}
+        MVC_ANALYZE: ${{ inputs.analyze }}
+        MVC_ALLOW_MISSING_FLUX: ${{ inputs.allow-missing-flux }}
+        MVC_PROBE_HOSTS: ${{ inputs.probe-hosts }}
+        MVC_PROBE_FILE: ${{ inputs.probe-file }}
+        MVC_INCLUDE_OBSERVABILITY: ${{ inputs.include-observability }}
+        MVC_WAIT_TIMEOUT: ${{ inputs.wait-timeout }}
+        MVC_KEEP_CLUSTER: ${{ inputs.keep-cluster }}
+        MVC_CLUSTER_NAME: ${{ inputs.cluster-name }}
+        MVC_COMMENT_TITLE: ${{ inputs.comment-title }}
+        MVC_WRITE_SUMMARY: ${{ inputs.write-summary }}
+        MVC_COMMENT_ON_PR: ${{ inputs.comment-on-pr }}
+        MVC_GITHUB_TOKEN: ${{ inputs.github-token }}
         MVC_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+        MVC_PR_NUMBER: ${{ github.event.pull_request.number }}
       run: |
         set -euo pipefail
+
+        md_file="${RUNNER_TEMP}/mvc-cloud-status-${MVC_CMD}.md"
+        rm -f "$md_file"
 
         args=()
         case "$MVC_CMD" in
           status)
-            args=(status --json --namespace "$MVC_NAMESPACE" --flux-namespace "$MVC_FLUX_NAMESPACE")
+            args=(status --json --namespace "$MVC_NAMESPACE" --flux-namespace "$MVC_FLUX_NAMESPACE" --title "$MVC_COMMENT_TITLE" --markdown-out "$md_file")
             if [ -n "$MVC_KUBECONFIG" ]; then
               args+=(--kubeconfig "$MVC_KUBECONFIG")
+            fi
+            if [ -n "$MVC_WORKLOAD_NAMESPACE" ]; then
+              args+=(--workload-namespace "$MVC_WORKLOAD_NAMESPACE")
+            fi
+            if [ "$MVC_ANALYZE" = "true" ]; then
+              args+=(--analyze)
+            fi
+            if [ "$MVC_ALLOW_MISSING_FLUX" = "true" ]; then
+              args+=(--allow-missing-flux)
+            fi
+            if [ -n "$MVC_PROBE_HOSTS" ]; then
+              args+=(--probe "$MVC_PROBE_HOSTS")
+            fi
+            if [ -n "$MVC_PROBE_FILE" ]; then
+              args+=(--probe-file "$MVC_PROBE_FILE")
             fi
             ;;
           doctor)
@@ -86,13 +173,36 @@ runs:
               echo "manifests-path is required when command is 'validate'" >&2
               exit 2
             fi
-            args=(validate "$MVC_MANIFESTS_PATH" --json)
+            args=(validate "$MVC_MANIFESTS_PATH" --json --title "$MVC_COMMENT_TITLE" --markdown-out "$md_file")
             if [ "$MVC_REQUIRE_ISTIOCTL" = "true" ]; then
               args+=(--require-istioctl)
             fi
             ;;
+          preview)
+            if [ -z "$MVC_MANIFESTS_PATH" ]; then
+              echo "manifests-path is required when command is 'preview'" >&2
+              exit 2
+            fi
+            tools_dir="${RUNNER_TEMP}/mvc-tools"
+            args=(preview "$MVC_MANIFESTS_PATH" --json --title "$MVC_COMMENT_TITLE" --markdown-out "$md_file" --wait-timeout "$MVC_WAIT_TIMEOUT" --cluster-name "$MVC_CLUSTER_NAME" --tools-dir "$tools_dir")
+            if [ -n "$MVC_WORKLOAD_NAMESPACE" ]; then
+              args+=(--workload-namespace "$MVC_WORKLOAD_NAMESPACE")
+            fi
+            if [ -n "$MVC_PROBE_HOSTS" ]; then
+              args+=(--probe "$MVC_PROBE_HOSTS")
+            fi
+            if [ -n "$MVC_PROBE_FILE" ]; then
+              args+=(--probe-file "$MVC_PROBE_FILE")
+            fi
+            if [ "$MVC_INCLUDE_OBSERVABILITY" = "true" ]; then
+              args+=(--include-observability)
+            fi
+            if [ "$MVC_KEEP_CLUSTER" = "true" ]; then
+              args+=(--keep-cluster)
+            fi
+            ;;
           *)
-            echo "Unsupported command: $MVC_CMD (expected 'status', 'doctor', or 'validate')" >&2
+            echo "Unsupported command: $MVC_CMD (expected 'status', 'doctor', 'validate', or 'preview')" >&2
             exit 2
             ;;
         esac
@@ -113,10 +223,48 @@ runs:
         ingress_url=""
         if [ -n "$out" ] && jq -e . >/dev/null 2>&1 <<< "$out"; then
           ok=$(jq -r '.ok // false' <<< "$out")
-          if [ "$MVC_CMD" = "status" ]; then
+          if [ "$MVC_CMD" = "status" ] || [ "$MVC_CMD" = "preview" ]; then
             ingress_address=$(jq -r '.ingress.address // empty' <<< "$out")
             ingress_port=$(jq -r '.ingress.reachable_port // empty' <<< "$out")
             ingress_url=$(jq -r '.ingress.url // empty' <<< "$out")
+          fi
+        fi
+
+        if [ "$MVC_CMD" = "preview" ] && [ "$MVC_KEEP_CLUSTER" = "true" ] && [ -d "${RUNNER_TEMP}/mvc-tools" ]; then
+          echo "${RUNNER_TEMP}/mvc-tools" >> "$GITHUB_PATH"
+        fi
+
+        markdown_out_path=""
+        if [ -s "$md_file" ]; then
+          markdown_out_path="$md_file"
+          if [ "$MVC_WRITE_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "$md_file" >> "$GITHUB_STEP_SUMMARY"
+            printf '\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+        fi
+
+        should_comment="false"
+        if [ "$MVC_COMMENT_ON_PR" = "true" ]; then
+          should_comment="true"
+        elif [ "$MVC_COMMENT_ON_PR" = "auto" ] && [ -n "$MVC_PR_NUMBER" ]; then
+          should_comment="true"
+        fi
+
+        if [ "$should_comment" = "true" ] && [ -n "$markdown_out_path" ] && [ -n "$MVC_PR_NUMBER" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
+          post_rc=0
+          existing_id=$(GH_TOKEN="$MVC_GITHUB_TOKEN" gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${MVC_PR_NUMBER}/comments" \
+            --jq '.[] | select((.body // "") | contains("<!-- mvc-cloud-status -->")) | .id' 2>/dev/null | awk 'NR==1 { print }') || existing_id=""
+          if [ -n "$existing_id" ]; then
+            GH_TOKEN="$MVC_GITHUB_TOKEN" gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing_id}" -F "body=@${markdown_out_path}" >/dev/null || post_rc=$?
+          else
+            GH_TOKEN="$MVC_GITHUB_TOKEN" gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${MVC_PR_NUMBER}/comments" -F "body=@${markdown_out_path}" >/dev/null || post_rc=$?
+          fi
+          if [ "$post_rc" -ne 0 ]; then
+            if [ "$MVC_COMMENT_ON_PR" = "true" ]; then
+              echo "::error::Failed to post or update MVC Cloud Status PR comment." >&2
+              exit "$post_rc"
+            fi
+            echo "::notice::Could not post MVC Cloud Status PR comment (token may lack pull-requests:write); continuing because comment-on-pr is 'auto'."
           fi
         fi
 
@@ -125,6 +273,7 @@ runs:
           echo "ingress-address=${ingress_address}"
           echo "ingress-port=${ingress_port}"
           echo "ingress-url=${ingress_url}"
+          echo "markdown-file=${markdown_out_path}"
           echo "json<<MVC_JSON_EOF"
           printf '%s\n' "$out"
           echo "MVC_JSON_EOF"
