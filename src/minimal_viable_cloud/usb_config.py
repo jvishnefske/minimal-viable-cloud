@@ -123,17 +123,17 @@ class UsbConfigError(ValueError):
     """Raised when `mvc.env` contains invalid or inconsistent settings."""
 
 
-def _confine(requested: str | os.PathLike[str]) -> str:
-    """Resolve `requested` with `os.path.realpath` and require it to lie inside `ALLOWED_BASES`."""
+def _confine(requested: str | os.PathLike[str]) -> Path:
+    """Resolve `requested` with `os.path.realpath`; it must lie strictly inside one of `ALLOWED_BASES`."""
     real = os.path.realpath(requested)
     for base in ALLOWED_BASES:
         real_base = os.path.realpath(base)
-        if os.path.commonpath([real_base, real]) == real_base:
-            return real
+        if os.path.commonpath([real_base, real]) == real_base and real != real_base:
+            return Path(real)
     raise UsbConfigError(f"Path {str(requested)!r} is outside the permitted locations: {', '.join(ALLOWED_BASES)}")
 
 
-def _write_file(requested: str | os.PathLike[str], text: str, mode: int = 0o640) -> str:
+def _write_file(requested: str | os.PathLike[str], text: str, mode: int = 0o640) -> None:
     """Write `text` to a confined path, creating it with the restrictive `mode` (owner/group only)."""
     real = _confine(requested)
     os.makedirs(os.path.dirname(real), exist_ok=True)
@@ -141,7 +141,6 @@ def _write_file(requested: str | os.PathLike[str], text: str, mode: int = 0o640)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         os.fchmod(fh.fileno(), mode)
         fh.write(text)
-    return real
 
 
 def _read_file(requested: str | os.PathLike[str]) -> str | None:
@@ -283,7 +282,7 @@ def _resolve_config_file_ref(raw_path: str, key: str, config_dir: Path | None) -
         if config_dir is None:
             return p
         p = config_dir / p
-    return Path(_confine(p))
+    return _confine(p)
 
 
 def _validate_ssh_key_line(line: str, source: str) -> str:
@@ -570,7 +569,7 @@ def render_flux_manifests(
     return "\n---\n".join(docs) + "\n"
 
 
-def _write_token(cfg: UsbBootConfig, token_real: str) -> None:
+def _write_token(cfg: UsbBootConfig, token_real: Path) -> None:
     """Install the k3s token (owner-only): copied from K3S_TOKEN_FILE, kept if present, else generated."""
     if cfg.k3s_token_file is not None:
         token_value = _read_file(cfg.k3s_token_file)
@@ -583,11 +582,11 @@ def _write_token(cfg: UsbBootConfig, token_real: str) -> None:
         _write_file(token_real, os.urandom(32).hex() + "\n", 0o600)
 
 
-def _write_ssh_keys(cfg: UsbBootConfig, keys_real: str) -> None:
+def _write_ssh_keys(cfg: UsbBootConfig, keys_real: Path) -> None:
     if cfg.ssh_authorized_keys:
         _write_file(keys_real, "\n".join(cfg.ssh_authorized_keys) + "\n")
-    elif os.path.exists(keys_real):
-        os.remove(keys_real)
+    elif keys_real.exists():
+        keys_real.unlink()
 
 
 def apply_usb_config(
@@ -606,7 +605,7 @@ def apply_usb_config(
     token_real = _confine(token_out)
     _write_token(cfg, token_real)
     _write_ssh_keys(cfg, _confine(ssh_keys_out))
-    _write_file(k3s_config_out, render_k3s_config(cfg, token_path=token_real))
+    _write_file(k3s_config_out, render_k3s_config(cfg, token_path=str(token_real)))
     _write_file(
         k3s_role_out,
         f"MVC_HOSTNAME={cfg.hostname}\n"

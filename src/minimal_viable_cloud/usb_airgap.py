@@ -41,8 +41,8 @@ _DIGEST_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 _MANIFEST_PATH_RE = re.compile(r"^/v2/([a-z0-9][a-z0-9._/-]*)/manifests/([^/]+)$")
 _BLOB_PATH_RE = re.compile(r"^/v2/([a-z0-9][a-z0-9._/-]*)/blobs/(sha256:[0-9a-f]{64})$")
 _TAGS_PATH_RE = re.compile(r"^/v2/([a-z0-9][a-z0-9._/-]*)/tags/list$")
-_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+@= -]{0,254}$")
-_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+_SAFE_NAME_RE = re.compile(r"^\w[\w.+@= -]{0,254}$", re.ASCII)
+_TAG_RE = re.compile(r"^\w[\w.-]{0,127}$", re.ASCII)
 _TAR_GZ = ".tar.gz"
 _OCI_TAR_SUFFIXES = (".tar", _TAR_GZ, ".tgz")
 _IMAGE_TAR_SUFFIXES = (".tar", ".tar.zst", _TAR_GZ, ".tgz")
@@ -79,13 +79,13 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def confine_path(requested: str | os.PathLike[str]) -> str:
-    """Resolve `requested` with `os.path.realpath` and require it to lie inside `ALLOWED_BASES`."""
+def confine_path(requested: str | os.PathLike[str]) -> Path:
+    """Resolve `requested` with `os.path.realpath`; it must lie strictly inside one of `ALLOWED_BASES`."""
     real = os.path.realpath(requested)
     for base in ALLOWED_BASES:
         real_base = os.path.realpath(base)
-        if os.path.commonpath([real_base, real]) == real_base:
-            return real
+        if os.path.commonpath([real_base, real]) == real_base and real != real_base:
+            return Path(real)
     raise AirgapVerificationError(
         f"Path {str(requested)!r} is outside the permitted locations: {', '.join(ALLOWED_BASES)}"
     )
@@ -181,7 +181,7 @@ def verify_bundle_manifest(bundle_dir: Path) -> dict[str, Any]:
 
 
 def _safe_extract_tar(tar_path: Path | str, dest_dir: Path | str) -> None:
-    dest_real = confine_path(dest_dir)
+    dest_real = str(confine_path(dest_dir))
     os.makedirs(dest_real, exist_ok=True)
     with tarfile.open(tar_path, "r:*") as tf:
         members = tf.getmembers()
@@ -286,7 +286,7 @@ def _install_k3s_binary(bundle_root: str, bin_dest: str, verified_paths: set[str
     src = _join_within(_join_within(bundle_root, "k3s"), "k3s")
     if not os.path.isfile(src):
         return False
-    bin_root = confine_path(bin_dest)
+    bin_root = str(confine_path(bin_dest))
     os.makedirs(bin_root, exist_ok=True)
     dest_bin = _join_within(bin_root, "k3s")
     shutil.copy2(src, dest_bin)
@@ -295,7 +295,7 @@ def _install_k3s_binary(bundle_root: str, bin_dest: str, verified_paths: set[str
 
 
 def _stage_images(bundle_root: str, images_dest: str, verified_paths: set[str]) -> list[str]:
-    images_root = confine_path(images_dest)
+    images_root = str(confine_path(images_dest))
     os.makedirs(images_root, exist_ok=True)
     staged: list[str] = []
     for sub in ("k3s", "oci-images"):
@@ -309,7 +309,7 @@ def _stage_manifests(bundle_root: str, manifests_dest: str, verified_paths: set[
     manifests_src = _join_within(bundle_root, "manifests")
     if not os.path.isdir(manifests_src):
         return []
-    manifests_root = confine_path(manifests_dest)
+    manifests_root = str(confine_path(manifests_dest))
     os.makedirs(manifests_root, exist_ok=True)
     staged: list[str] = []
     for name in _verified_files(bundle_root, "manifests", verified_paths, (".yaml",)):
@@ -329,14 +329,14 @@ def stage_airgap_bundle(
     is_server: bool = True,
 ) -> dict[str, Any]:
     """Verify an airgap bundle against `bundle-manifest.json` and stage its artifacts."""
-    bundle_root = confine_path(bundle_dir)
+    bundle_root = str(confine_path(bundle_dir))
     manifest = verify_bundle_manifest(Path(bundle_root))
     verified_paths = set(manifest["sha256"].keys())
 
     k3s_binary_installed = _install_k3s_binary(bundle_root, str(bin_dest), verified_paths)
     images_staged = _stage_images(bundle_root, str(images_dest), verified_paths)
     manifests_staged = _stage_manifests(bundle_root, str(manifests_dest), verified_paths) if is_server else []
-    oci_repos = _stage_oci_layouts(bundle_root, confine_path(oci_dest), verified_paths)
+    oci_repos = _stage_oci_layouts(bundle_root, str(confine_path(oci_dest)), verified_paths)
 
     return {
         "bundle_dir": bundle_root,
@@ -358,7 +358,7 @@ class OciLayoutStore:
     """Read-only index over one or more OCI Image Layout directories under `root`."""
 
     def __init__(self, root: Path | str) -> None:
-        self.root = confine_path(root)
+        self.root = str(confine_path(root))
         self._repos: dict[str, str] = {}
         self.reload()
 
@@ -568,12 +568,17 @@ def _run_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _find_bundle(args: argparse.Namespace) -> Path | None:
+    if args.bundle_dir is not None:
+        return args.bundle_dir
+    return discover_airgap_bundle([confine_path(root) for root in args.search])
+
+
 def _run_stage(args: argparse.Namespace) -> int:
-    bundle_dir = args.bundle_dir
+    bundle_dir: Path | None = None
     try:
-        status_out = confine_path(args.status_out)
-        if bundle_dir is None:
-            bundle_dir = discover_airgap_bundle([Path(confine_path(root)) for root in args.search])
+        status_out = str(confine_path(args.status_out))
+        bundle_dir = _find_bundle(args)
         if bundle_dir is None:
             print("[mvc-airgap] No airgap bundle detected; running in online mode.")
             _write_text(status_out, json.dumps({"detected": False}, indent=2) + "\n")
