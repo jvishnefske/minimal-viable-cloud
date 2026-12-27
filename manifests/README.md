@@ -10,6 +10,7 @@ Kustomize sources deployed via gitless Flux OCI artifacts in two ordered layers 
 - `overlays/` — Target overlays layered onto `base/`:
   - `fedora-coreos/`, `ubuntu-core/`, `nixos/` — 1-server distro overlays (patch `OS_DISTRO`).
   - `fedora-coreos-ha/` — 3-server HA overlay (3 replicas, host anti-affinity, PDBs, Istio retries + outlier detection, and 3-replica `mvc-ingressgateway` on NodePort `30080`).
+- `examples/cnpg-postgres/` — Optional HA PostgreSQL example (CloudNativePG operator + 3-instance cluster with operator-generated credentials); see [docs/databases.md](../docs/databases.md).
 
 ## Validate Offline
 

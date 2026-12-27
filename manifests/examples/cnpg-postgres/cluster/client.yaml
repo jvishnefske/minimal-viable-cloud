@@ -1,0 +1,22 @@
+# Example consumer: reads the operator-generated Secret and talks to the read/write Service.
+# Replace with your workload (see docs/databases.md). Reads go to `example-pg-ro` / `-r`.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: example-pg-smoke
+  namespace: example-db
+spec:
+  backoffLimit: 6
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: psql
+          image: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:c3c5892ccc22ed7767e3ba27dedfe6befe460d4b2a8aaa4b0371c1041b2dc701
+          command: ["psql", "$(DATABASE_URI)", "-v", "ON_ERROR_STOP=1", "-c", "select version(), pg_is_in_recovery() as replica, current_user;"]
+          env:
+            - name: DATABASE_URI
+              valueFrom:
+                secretKeyRef:
+                  name: example-pg-app
+                  key: uri

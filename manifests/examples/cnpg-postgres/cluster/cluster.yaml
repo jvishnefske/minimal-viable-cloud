@@ -1,0 +1,49 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: example-pg
+  namespace: example-db
+spec:
+  # 1 primary + 2 streaming replicas; the operator promotes a replica on primary loss.
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:c3c5892ccc22ed7767e3ba27dedfe6befe460d4b2a8aaa4b0371c1041b2dc701
+  # Do not create the all-powerful `postgres` superuser Secret; apps get a scoped owner.
+  enableSuperuserAccess: false
+  primaryUpdateStrategy: unsupervised
+  # Quorum-based synchronous replication: a commit waits for >=1 replica ack.
+  postgresql:
+    synchronous:
+      method: any
+      number: 1
+    parameters:
+      max_connections: "200"
+      shared_buffers: 256MB
+  bootstrap:
+    initdb:
+      database: app
+      owner: app
+      # No `secret:` -> the operator generates a random password at provisioning and stores
+      # it in Secret `example-pg-app` (keys: username, password, host, port, dbname, uri,
+      # jdbc-uri, pgpass). It is created once and never regenerated on reconcile.
+  storage:
+    size: 5Gi
+    # storageClassName: <cloud block storage class, ReadWriteOnce>   # default class if unset
+  walStorage:
+    size: 2Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 512Mi
+  # Spread instances across nodes (use topologyKey topology.kubernetes.io/zone on multi-AZ
+  # clouds). `preferred` keeps a 3-instance cluster schedulable on fewer nodes.
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: kubernetes.io/hostname
+    podAntiAffinityType: preferred
+  # Backups / PITR: point at an object store and add a ScheduledBackup, see docs/databases.md.
+  # backup:
+  #   barmanObjectStore:
+  #     destinationPath: s3://<bucket>/example-pg
+  #     s3Credentials: {...}
