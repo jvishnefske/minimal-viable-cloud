@@ -696,6 +696,51 @@ def _collect_workloads(
     return extract_workloads(ctrl_data, pods_data, namespaces=workload_namespaces)
 
 
+def _filter_selector_ingress_services(services_payload: dict[str, Any]) -> dict[str, Any]:
+    matched = [
+        item
+        for item in (services_payload.get(_ITEMS) or [])
+        if isinstance(item, dict) and ((item.get("spec") or {}).get("selector") or {}).get("istio") == "ingressgateway"
+    ]
+    return {_ITEMS: matched}
+
+
+def _discover_ingress_endpoint(
+    *,
+    kubeconfig: Path | None,
+    runner: CommandRunner,
+    node_ips: list[str],
+    preferred_namespace: str,
+    errors: list[str],
+) -> IngressEndpoint | None:
+    svc_data, svc_err = _run_kubectl_json(
+        ["get", "svc", "-A", "-l", INGRESS_LABEL_SELECTOR],
+        kubeconfig=kubeconfig,
+        runner=runner,
+    )
+    if svc_err:
+        errors.append(svc_err)
+        return None
+    ingress = (
+        extract_ingress_endpoint(svc_data, ready_node_ips=node_ips, preferred_namespace=preferred_namespace)
+        if svc_data
+        else None
+    )
+    if ingress is not None:
+        return ingress
+
+    all_svcs, all_err = _run_kubectl_json(["get", "svc", "-A"], kubeconfig=kubeconfig, runner=runner)
+    if all_svcs is not None and not all_err:
+        ingress = extract_ingress_endpoint(
+            _filter_selector_ingress_services(all_svcs),
+            ready_node_ips=node_ips,
+            preferred_namespace=preferred_namespace,
+        )
+    if ingress is None:
+        errors.append(f"No ingress Service found matching label or selector `{INGRESS_LABEL_SELECTOR}`")
+    return ingress
+
+
 def collect_cluster_status(
     *,
     kubeconfig: Path | None = None,
@@ -718,18 +763,13 @@ def collect_cluster_status(
         errors.append(nodes_err)
     node_ips = extract_ready_node_ips(nodes_data) if nodes_data else []
 
-    svc_data, svc_err = _run_kubectl_json(
-        ["get", "svc", "-A", "-l", INGRESS_LABEL_SELECTOR],
+    ingress = _discover_ingress_endpoint(
         kubeconfig=kubeconfig,
         runner=exec_runner,
+        node_ips=node_ips,
+        preferred_namespace=namespace,
+        errors=errors,
     )
-    if svc_err:
-        errors.append(svc_err)
-    ingress = (
-        extract_ingress_endpoint(svc_data, ready_node_ips=node_ips, preferred_namespace=namespace) if svc_data else None
-    )
-    if svc_data is not None and ingress is None:
-        errors.append(f"No ingress Service found matching label `{INGRESS_LABEL_SELECTOR}`")
 
     flux_data, flux_err = _run_kubectl_json(
         ["get", "ocirepository,kustomization", "-n", flux_namespace],

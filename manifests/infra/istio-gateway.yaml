@@ -46,6 +46,9 @@ kind: Service
 metadata:
   name: mvc-ingressgateway
   namespace: mvc
+  labels:
+    app: mvc-ingressgateway
+    istio: ingressgateway
 spec:
   type: NodePort
   externalTrafficPolicy: Local
