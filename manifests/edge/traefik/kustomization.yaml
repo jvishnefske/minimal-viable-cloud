@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Optional public edge: Traefik terminates TLS on 80/443 (ACME: TLS-ALPN-01 + HTTP-01) and
+# forwards plain HTTP to the Istio ingress gateway (mvc/mvc-ingressgateway), so service repos keep
+# using VirtualServices bound to `mvc/mvc-gateway` unchanged. k3s's bundled Traefik stays disabled
+# (iac/nixos/k3s-server.nix); this is a pinned, mesh-aware replacement. See docs/edge-traefik.md.
+#   kubectl apply -k manifests/edge/traefik
+namespace: traefik-edge
+resources:
+  - namespace.yaml
+  - traefik.yaml
+configMapGenerator:
+  - name: traefik-config
+    files:
+      - traefik.yaml=config/static.yaml
+      - dynamic.yaml=config/dynamic.yaml
+    options:
+      disableNameSuffixHash: true

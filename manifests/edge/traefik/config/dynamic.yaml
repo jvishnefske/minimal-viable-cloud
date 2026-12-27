@@ -1,0 +1,23 @@
+http:
+  routers:
+    # Everything on :80 goes to the mesh ingress gateway (Host header preserved, so Istio
+    # VirtualService host matching works as before). ACME HTTP-01 is answered before routing.
+    to-mesh-http:
+      entryPoints: [web]
+      rule: PathPrefix(`/`)
+      service: mesh-gateway
+    # :443 with Traefik's built-in default certificate until an overlay requests real ones:
+    # add to this router
+    #   tls: {certResolver: le, domains: [{main: example.com, sans: [www.example.com]}]}
+    # (domains are required for a catch-all rule; or use per-host `Host(...)` routers).
+    to-mesh-https:
+      entryPoints: [websecure]
+      rule: PathPrefix(`/`)
+      service: mesh-gateway
+      tls: {}
+  services:
+    mesh-gateway:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: http://mvc-ingressgateway.mvc.svc.cluster.local:80

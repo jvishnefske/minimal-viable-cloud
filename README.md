@@ -61,7 +61,7 @@ You can also run `command: status` against an existing cluster or `command: vali
 | **3** | **Minimum HA.** 3-node embedded etcd tolerates 1 server loss with full quorum; 2 losses keep existing pods serving read-only data plane while writes pause. | Production on-prem baseline | Supported (`fedora-coreos-ha` + rolling test) |
 | **N (4+)** | **Scale-out HA.** Keep a 3-server (or 5-server) control plane and add dedicated worker nodes for workload capacity. | Growing fleets | Planned ([docs/roadmap.md](docs/roadmap.md)) |
 
-See [docs/topologies.md](docs/topologies.md) for diagrams, failure modes, sizing, and ports.
+See [docs/topologies.md](docs/topologies.md) for diagrams, failure modes, sizing, and ports. Optional extra: [docs/edge-traefik.md](docs/edge-traefik.md) (Traefik ACME edge).
 
 ## What "Gitless GitOps" Means Here
 
