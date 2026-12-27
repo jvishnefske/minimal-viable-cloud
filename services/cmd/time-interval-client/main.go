@@ -9,13 +9,10 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"os/signal"
 	"strconv"
-	"syscall"
 	"time"
 
 	"connectrpc.com/connect"
-	"connectrpc.com/otelconnect"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -23,8 +20,8 @@ import (
 
 	intervalv1 "github.com/minimal-viable-cloud/services/gen/interval/v1"
 	"github.com/minimal-viable-cloud/services/gen/interval/v1/intervalv1connect"
+	"github.com/minimal-viable-cloud/services/internal/app"
 	"github.com/minimal-viable-cloud/services/internal/serviceurl"
-	"github.com/minimal-viable-cloud/services/internal/telemetry"
 )
 
 func envInt64(key string, fallback int64) int64 {
@@ -42,41 +39,18 @@ func envInt64(key string, fallback int64) int64 {
 func main() {
 	once := flag.Bool("once", false, "Invoke GetInterval once, print JSON result to stdout, flush traces, and exit")
 	flag.Parse()
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	if err := run(ctx, *once, os.Stdout); err != nil {
-		log.Fatal(err)
-	}
+	app.Main(func(ctx context.Context) error { return run(ctx, *once, os.Stdout) })
 }
 
 // run calls GetInterval once (printing the JSON result to out) or, unless once, polls it
 // until ctx is done. The configuration comes from the environment.
 func run(ctx context.Context, once bool, out io.Writer) error {
-
-	osDistro := os.Getenv("OS_DISTRO")
-	if osDistro == "" {
-		osDistro = "unknown"
-	}
-	serviceName := os.Getenv("OTEL_SERVICE_NAME")
-	if serviceName == "" {
-		serviceName = "time-interval-client-" + osDistro
-	}
-
-	shutdown, err := telemetry.InitTracer(ctx, serviceName)
+	osDistro, serviceName := app.Identity("time-interval-client")
+	otelInterceptor, stopTracing, err := app.Tracing(ctx, serviceName)
 	if err != nil {
-		return fmt.Errorf("init tracer: %w", err)
+		return err
 	}
-	defer func() {
-		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = shutdown(shCtx)
-	}()
-
-	otelInterceptor, err := otelconnect.NewInterceptor()
-	if err != nil {
-		return fmt.Errorf("otelconnect interceptor: %w", err)
-	}
+	defer stopTracing()
 
 	intervalServerURL, err := serviceurl.FromEnv(serviceurl.Spec{
 		AddrEnv:      "TIME_INTERVAL_SERVER_ADDR",
@@ -145,12 +119,16 @@ func run(ctx context.Context, once bool, out io.Writer) error {
 		return err
 	}
 
-	log.Printf("time-interval-client (%s) polling %s every %dms", serviceName, intervalServerURL, pollMs)
-	if res, err := callOnce(); err != nil {
-		log.Printf("GetInterval error: %v", err)
-	} else {
-		log.Printf("GetInterval OK os=%s duration_ms=%v trace_id=%s", res["os_distro"], res["duration_ms"], res["trace_id"])
+	logOnce := func() {
+		if res, err := callOnce(); err != nil {
+			log.Printf("GetInterval error: %v", err)
+		} else {
+			log.Printf("GetInterval OK os=%s duration_ms=%v trace_id=%s", res["os_distro"], res["duration_ms"], res["trace_id"])
+		}
 	}
+
+	log.Printf("time-interval-client (%s) polling %s every %dms", serviceName, intervalServerURL, pollMs)
+	logOnce()
 
 	ticker := time.NewTicker(time.Duration(pollMs) * time.Millisecond)
 	defer ticker.Stop()
@@ -160,11 +138,7 @@ func run(ctx context.Context, once bool, out io.Writer) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			if res, err := callOnce(); err != nil {
-				log.Printf("GetInterval error: %v", err)
-			} else {
-				log.Printf("GetInterval OK os=%s duration_ms=%v trace_id=%s", res["os_distro"], res["duration_ms"], res["trace_id"])
-			}
+			logOnce()
 		}
 	}
 }
