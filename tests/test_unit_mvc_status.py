@@ -381,6 +381,40 @@ def test_collect_cluster_status_missing_ingress_service() -> None:
     assert any("No ingress Service found" in e for e in status.errors)
 
 
+def test_collect_cluster_status_falls_back_to_service_selector() -> None:
+    def selector_only_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "nodes" in cmd:
+            return _proc(_nodes_json())
+        if "svc" in cmd and "-l" in cmd:
+            return _proc(json.dumps({"items": []}))
+        if "svc" in cmd:
+            return _proc(
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {"name": "mvc-ingressgateway", "namespace": "mvc"},
+                                "spec": {
+                                    "type": "NodePort",
+                                    "selector": {"istio": "ingressgateway"},
+                                    "ports": [{"name": "http2", "port": 80, "nodePort": 30080}],
+                                },
+                            }
+                        ]
+                    }
+                )
+            )
+        if "ocirepository,kustomization" in cmd:
+            return _proc(_flux_json(all_ready=True))
+        return _proc(json.dumps({"items": []}))
+
+    status = collect_cluster_status(runner=selector_only_runner)
+    assert status.ok is True
+    assert status.ingress is not None
+    assert status.ingress.service == "mvc-ingressgateway"
+    assert status.ingress.reachable_port == 30080
+
+
 def test_route_probes_over_local_http_server(tmp_path: Path) -> None:
     seen_hosts: list[str] = []
 
