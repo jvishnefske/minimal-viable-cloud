@@ -246,7 +246,8 @@ def test_github_action_manifest_contract_and_no_script_injection() -> None:
     assert {"command", "version", "kubeconfig", "namespace", "flux-namespace", "fail-on-error"} <= set(data["inputs"])
     assert {"ok", "json", "ingress-address", "ingress-port", "ingress-url"} <= set(data["outputs"])
 
+    run_steps = [step for step in data["runs"]["steps"] if step.get("id") == "run"]
+    assert len(run_steps) == 1
     for step in data["runs"]["steps"]:
-        run_script = step.get("run", "")
-        assert "${{ inputs." not in run_script
-        assert "--no-build" in run_script
+        assert "${{ inputs." not in step.get("run", "")
+    assert "--no-build" in run_steps[0]["run"]
