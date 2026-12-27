@@ -55,6 +55,16 @@ outputs:
 runs:
   using: composite
   steps:
+    - id: check-uv
+      shell: bash
+      run: |
+        if command -v uv >/dev/null 2>&1; then
+          echo "present=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "present=false" >> "$GITHUB_OUTPUT"
+        fi
+    - if: steps.check-uv.outputs.present != 'true'
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
     - id: run
       shell: bash
       env:
