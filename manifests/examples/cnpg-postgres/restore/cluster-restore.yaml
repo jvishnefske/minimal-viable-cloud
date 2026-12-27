@@ -1,0 +1,56 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: example-pg-restored
+  namespace: example-db
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:c3c5892ccc22ed7767e3ba27dedfe6befe460d4b2a8aaa4b0371c1041b2dc701
+  enableSuperuserAccess: false
+  primaryUpdateStrategy: unsupervised
+  postgresql:
+    synchronous:
+      method: any
+      number: 1
+    parameters:
+      max_connections: "200"
+      shared_buffers: 256MB
+  bootstrap:
+    recovery:
+      source: example-pg-archive
+      # Restores to the latest available WAL by default. For Point-in-Time Recovery (PITR)
+      # before an accidental DROP/DELETE, uncomment recoveryTarget and set targetTime (UTC):
+      # recoveryTarget:
+      #   targetTime: "2026-12-27 02:30:00.00000+00"
+      #   exclusive: true
+      database: app
+      owner: app
+  externalClusters:
+    - name: example-pg-archive
+      barmanObjectStore:
+        destinationPath: s3://mvc-pg-backups/example-pg
+        endpointURL: https://s3.us-east-1.amazonaws.com
+        serverName: example-pg
+        s3Credentials:
+          accessKeyId:
+            name: example-pg-backup-s3
+            key: ACCESS_KEY_ID
+          secretAccessKey:
+            name: example-pg-backup-s3
+            key: ACCESS_SECRET_KEY
+        wal:
+          maxParallel: 4
+  storage:
+    size: 5Gi
+  walStorage:
+    size: 2Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 512Mi
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: kubernetes.io/hostname
+    podAntiAffinityType: preferred

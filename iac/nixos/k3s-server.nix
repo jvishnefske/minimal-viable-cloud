@@ -10,6 +10,7 @@
 let
   servers = config.mvc.k3s.servers;
   init = config.mvc.k3s.init;
+  etcdBackup = config.mvc.k3s.etcdBackup;
   me = config.networking.hostName;
 in
 {
@@ -27,13 +28,77 @@ in
       default = "nixos-node";
       description = "Control-plane hostname that runs --cluster-init.";
     };
+
+    etcdBackup = {
+      enable = lib.mkEnableOption "automated k3s embedded-etcd snapshots to an S3-compatible bucket";
+
+      scheduleCron = lib.mkOption {
+        type = lib.types.str;
+        default = "0 */6 * * *";
+        description = "Cron schedule for k3s etcd snapshots (UTC).";
+      };
+
+      retention = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 28;
+        description = "Number of snapshots to retain in S3 (28 = 7 days at 6h cadence).";
+      };
+
+      s3Endpoint = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        example = "nyc3.digitaloceanspaces.com";
+        description = "S3-compatible endpoint hostname (without scheme).";
+      };
+
+      s3Region = lib.mkOption {
+        type = lib.types.str;
+        default = "us-east-1";
+        description = "S3 region name (use 'auto' for Cloudflare R2).";
+      };
+
+      s3Bucket = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = "Target S3 bucket name for etcd snapshots.";
+      };
+
+      s3Folder = lib.mkOption {
+        type = lib.types.str;
+        default = "k3s-etcd";
+        description = "Key prefix inside the S3 bucket.";
+      };
+
+      s3CredentialsFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        example = "/run/secrets/k3s-etcd-s3.env";
+        description = "Runtime EnvironmentFile with AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (never in /nix/store).";
+      };
+
+      s3SkipSslVerify = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Skip TLS certificate verification for self-signed LAN S3/MinIO endpoints.";
+      };
+    };
   };
 
   config = {
-    assertions = [{
-      assertion = !config.services.k3s.enable || (servers ? ${me} && servers.${me} == config.mvc.lanIP);
-      message = "k3s-server.nix: ${me} is not a control-plane server at ${config.mvc.lanIP}";
-    }];
+    assertions = [
+      {
+        assertion = !config.services.k3s.enable || (servers ? ${me} && servers.${me} == config.mvc.lanIP);
+        message = "k3s-server.nix: ${me} is not a control-plane server at ${config.mvc.lanIP}";
+      }
+      {
+        assertion = !etcdBackup.enable || (etcdBackup.s3Endpoint != "" && etcdBackup.s3Bucket != "");
+        message = "k3s-server.nix: mvc.k3s.etcdBackup requires s3Endpoint and s3Bucket when enabled";
+      }
+      {
+        assertion = !etcdBackup.enable || etcdBackup.s3CredentialsFile != null;
+        message = "k3s-server.nix: mvc.k3s.etcdBackup requires s3CredentialsFile (outside /nix/store) when enabled";
+      }
+    ];
 
     services.k3s = {
       role = "server";
@@ -45,8 +110,24 @@ in
         "--write-kubeconfig-mode=0640"
         "--write-kubeconfig-group=wheel"
         "--tls-san=127.0.0.1"
-      ] ++ lib.concatLists (lib.mapAttrsToList (n: ip: [ "--tls-san=${ip}" "--tls-san=${n}" ]) servers);
+      ]
+      ++ lib.concatLists (lib.mapAttrsToList (n: ip: [ "--tls-san=${ip}" "--tls-san=${n}" ]) servers)
+      ++ lib.optionals etcdBackup.enable (
+        [
+          "--etcd-s3"
+          "--etcd-snapshot-schedule-cron=${etcdBackup.scheduleCron}"
+          "--etcd-snapshot-retention=${toString etcdBackup.retention}"
+          "--etcd-s3-endpoint=${etcdBackup.s3Endpoint}"
+          "--etcd-s3-region=${etcdBackup.s3Region}"
+          "--etcd-s3-bucket=${etcdBackup.s3Bucket}"
+          "--etcd-s3-folder=${etcdBackup.s3Folder}"
+        ]
+        ++ lib.optional etcdBackup.s3SkipSslVerify "--etcd-s3-skip-ssl-verify"
+      );
     };
+
+    systemd.services.k3s.serviceConfig.EnvironmentFile =
+      lib.mkIf etcdBackup.enable [ etcdBackup.s3CredentialsFile ];
 
     networking.firewall.allowedTCPPorts = [
       6443 # Kubernetes API server
