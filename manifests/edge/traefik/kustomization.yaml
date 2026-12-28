@@ -12,7 +12,7 @@ resources:
 configMapGenerator:
   - name: traefik-config
     files:
-      - traefik.yaml=config/static.yaml
-      - dynamic.yaml=config/dynamic.yaml
+      - traefik.yaml=config/static.conf
+      - dynamic.yaml=config/dynamic.conf
     options:
       disableNameSuffixHash: true
