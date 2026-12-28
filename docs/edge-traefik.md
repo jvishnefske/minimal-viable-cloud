@@ -6,7 +6,7 @@ fallback), and forwards plain HTTP to `mvc/mvc-ingressgateway`. Service repos ar
 `VirtualService`s still bind `mvc/mvc-gateway`, and the original `Host` header is preserved.
 
 ```
-client --TLS--> Traefik (traefik-edge, hostPort 80/443) --HTTP--> mvc-ingressgateway --mTLS--> pods
+client --TLS--> Traefik (traefik-edge, hostPort 80/443 -> containerPort 8000/8443) --HTTP--> mvc-ingressgateway --mTLS--> pods
 ```
 
 k3s's bundled Traefik stays disabled (`iac/nixos/k3s-server.nix`); this is a separate pinned
@@ -29,8 +29,10 @@ with `domains` to the `to-mesh-https` router (or per-host routers) in `config/dy
 - **One replica.** OSS Traefik cannot share `acme.json` between instances; the PVC is RWO and the
   Deployment uses `Recreate`. For HA edge or wildcards, use cert-manager with DNS-01 instead
   (Traefik can then read the resulting Secret).
-- hostPort 80/443 means one edge pod per node and free ports; the Istio gateway remains on
-  NodePort 30080 for in-cluster/LAN use.
+- `hostPort` 80/443 maps at L4 to unprivileged container ports 8000 (`web`) and 8443 (`websecure`),
+  with `/ping` on 8080, so Traefik runs non-root with `capabilities.drop: [ALL]` and no added Linux
+  capabilities (no `NET_BIND_SERVICE`). This still means one edge pod per node and free host ports
+  80/443; the Istio gateway remains on NodePort 30080 for in-cluster/LAN use.
 - Not part of `mvc-infra` or the kind preview: ACME cannot be validated from a throwaway cluster.
 
 Tests: `tests/test_unit_traefik_edge.py`.
