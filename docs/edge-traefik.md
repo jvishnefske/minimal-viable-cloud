@@ -18,9 +18,9 @@ Deployment (image pinned by digest; not in `ci/images.lock` because the kind pre
 kubectl apply -k manifests/edge/traefik
 ```
 
-Defaults use Let's Encrypt **staging**. For production, overlay `config/static.yaml`
+Defaults use Let's Encrypt **staging**. For production, overlay `config/static.conf`
 (`email`, `caServer: https://acme-v02.api.letsencrypt.org/directory`) and add a `tls.certResolver: le`
-with `domains` to the `to-mesh-https` router (or per-host routers) in `config/dynamic.yaml`.
+with `domains` to the `to-mesh-https` router (or per-host routers) in `config/dynamic.conf`.
 
 ## Constraints
 
