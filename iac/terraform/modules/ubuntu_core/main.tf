@@ -188,18 +188,8 @@ resource "null_resource" "microk8s_bootstrap" {
         sudo microk8s status --wait-ready --timeout 240
         sudo microk8s enable dns:${var.dns_server}
 
-        timeout 300 bash -c '
-          exec 3< <(exec sudo microk8s kubectl get nodes --watch --no-headers)
-          pid=$!
-          trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
-          grep -q -m 1 " Ready " <&3
-        '
-        timeout 300 bash -c '
-          exec 3< <(exec sudo microk8s kubectl -n kube-system get pods -l k8s-app=kube-dns --watch --no-headers)
-          pid=$!
-          trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
-          grep -q -m 1 "Running" <&3
-        '
+        sudo microk8s kubectl wait --for=condition=Ready nodes --all --timeout=300s
+        sudo microk8s kubectl -n kube-system wait --for=condition=Ready pods -l k8s-app=kube-dns --timeout=300s
         sudo microk8s kubectl get nodes
       REMOTE
     EOT

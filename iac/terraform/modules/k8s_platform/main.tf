@@ -36,12 +36,7 @@ resource "null_resource" "istio_and_flux" {
         if ! ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} bash -s <<WAITISTIO
 set -euo pipefail
 $KUBECTL -n istio-system wait --for=condition=Available deployment/istiod --timeout=4m
-timeout 60 bash -c '
-  exec 3< <(exec $KUBECTL get mutatingwebhookconfiguration istio-sidecar-injector --watch --no-headers -o custom-columns=CA:.webhooks[0].clientConfig.caBundle)
-  pid=\$!
-  trap "exec 3<&-; kill \$pid 2>/dev/null || true" EXIT
-  grep -q -m 1 "^[A-Za-z0-9]" <&3
-'
+$KUBECTL wait --for='jsonpath={.webhooks[0].clientConfig.caBundle}' mutatingwebhookconfiguration/istio-sidecar-injector --timeout=60s
 WAITISTIO
         then
           ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
