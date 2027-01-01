@@ -42,7 +42,8 @@ kubectl -n example-db logs job/example-pg-smoke
 ```
 
 With Flux, make the database a separate `Kustomization` with `dependsOn` the operator one, the same
-way `mvc-app` depends on `mvc-infra`.
+way `mvc-app` depends on `mvc-infra`. [manifests/examples/flux-oci-cnpg/](../manifests/examples/flux-oci-cnpg/)
+does exactly that with two cosign-verified OCI artifacts; see [flux-oci-examples.md](flux-oci-examples.md).
 
 ## High availability notes
 

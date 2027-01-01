@@ -1,0 +1,37 @@
+# Flux (CNCF graduated) source + Kustomization for the CloudNativePG operator artifact.
+# The artifact is `kubectl kustomize manifests/examples/cnpg-postgres/operator`, pushed with
+# `flux push artifact` and signed with a cosign key (see docs/flux-oci-examples.md).
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: cnpg-operator
+  namespace: flux-system
+spec:
+  interval: 10m
+  url: oci://ghcr.io/jvishnefske/mvc-example-cnpg-operator
+  ref:
+    tag: "1.31.0"
+  # Reject any artifact revision that is not signed by a key in this Secret. Key-based cosign
+  # verification runs offline in source-controller (no Rekor / Fulcio), so it also works airgapped.
+  verify:
+    provider: cosign
+    secretRef:
+      name: mvc-examples-cosign
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: cnpg-operator
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 1m
+  timeout: 5m
+  path: ./
+  prune: true
+  # Ready only once the CRDs are Established and the controller (and its webhook) is rolled out,
+  # so the dependent `example-db` Kustomization never applies a `Cluster` before the CRD exists.
+  wait: true
+  sourceRef:
+    kind: OCIRepository
+    name: cnpg-operator
