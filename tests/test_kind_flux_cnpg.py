@@ -210,3 +210,9 @@ def test_kind_flux_signed_operator_then_database(tmp_path: Path) -> None:
     except BaseException:
         _log_diagnostics()
         raise
+    finally:
+        # The probe is Ready=False by design; remove it so later `mvc status` checks see only real sources.
+        _run(
+            ["kubectl", "-n", "flux-system", "delete", "ocirepository", UNSIGNED_PROBE, "--ignore-not-found", "--wait"],
+            timeout=120,
+        )
