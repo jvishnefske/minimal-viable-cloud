@@ -5,11 +5,11 @@ Kustomize sources deployed via gitless Flux OCI artifacts in two ordered layers 
 ## Layout
 
 - [istio-operator.yaml](istio-operator.yaml) — `IstioOperator` spec (pinned Istio `1.31.3`, JSON stdout access logs, Tempo OTel tracing provider, resource limits).
-- `infra/` — Platform Flux Kustomization (`mvc-infra`): `mvc` namespace (`istio-injection: enabled`), `STRICT` `PeerAuthentication`, mesh `Telemetry`, Tempo, Prometheus, and Grafana + provisioned `mvc-istio-mesh` dashboard.
+- `infra/` — Platform Flux Kustomization (`mvc-infra`): `mvc` namespace (`istio-injection: enabled`), `STRICT` `PeerAuthentication`, mesh `Telemetry`, Tempo, Prometheus, and Grafana + provisioned `mvc-istio-mesh` dashboard, and the shared `mvc-ingressgateway` (a DaemonSet, one pod per node, NodePort `30080` / health `30021` with `externalTrafficPolicy: Local`) + `Gateway` `mvc-gateway`.
 - `base/` — Shared application manifests (`time-server`, `time-interval-server`, `time-interval-client`) and Istio `DestinationRule` / `VirtualService` routing (`ISTIO_MUTUAL`).
 - `overlays/` — Target overlays layered onto `base/`:
   - `fedora-coreos/`, `ubuntu-core/`, `nixos/` — 1-server distro overlays (patch `OS_DISTRO`).
-  - `fedora-coreos-ha/` — 3-server HA overlay (3 replicas, host anti-affinity, PDBs, Istio retries + outlier detection, and 3-replica `mvc-ingressgateway` on NodePort `30080`).
+  - `fedora-coreos-ha/` — 3-server HA overlay (3 replicas, host anti-affinity, PDBs, Istio retries + outlier detection).
 - `examples/cnpg-postgres/` — Optional HA PostgreSQL example (CloudNativePG operator, 3-instance cluster with operator-generated credentials, S3 `backup/` overlay, and PITR `restore/` bundle); see [docs/databases.md](../docs/databases.md) and [docs/backup-recovery.md](../docs/backup-recovery.md).
 - `examples/flux-oci-cnpg/` — Optional Flux objects that deploy the CNPG example as two cosign-verified OCI artifacts, database `dependsOn` operator; see [docs/flux-oci-examples.md](../docs/flux-oci-examples.md).
 - `edge/traefik/` — Optional public edge: Traefik with ACME (TLS-ALPN-01 + HTTP-01) forwarding to the Istio ingress gateway; see [docs/edge-traefik.md](../docs/edge-traefik.md).

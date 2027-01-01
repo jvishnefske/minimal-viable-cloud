@@ -4,13 +4,19 @@ metadata:
   name: mvc-ingressgateway
   namespace: mvc
 ---
+# One gateway pod per node (DaemonSet): the Service uses `externalTrafficPolicy: Local`, so a node
+# answers NodePort 30080 / health 30021 only with a local ready gateway. This holds on any node
+# count without a per-topology replica patch.
 apiVersion: apps/v1
-kind: Deployment
+kind: DaemonSet
 metadata:
   name: mvc-ingressgateway
   namespace: mvc
 spec:
-  replicas: 1
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: mvc-ingressgateway

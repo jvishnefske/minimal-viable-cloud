@@ -222,7 +222,7 @@ def test_collect_cluster_status_nodeport_happy_path(tmp_path: Path) -> None:
             return _proc(_nodeport_svc_json())
         if "ocirepository,kustomization" in cmd:
             return _proc(_flux_json(all_ready=True))
-        if "deployments,statefulsets" in cmd:
+        if "deployments,statefulsets,daemonsets" in cmd:
             return _proc(_controllers_json(web_ready=1))
         if "pods" in cmd:
             return _proc(_pods_json(failing=False))
@@ -288,7 +288,7 @@ def test_collect_cluster_status_surfaces_failing_workload_and_analyze_failure() 
             return _proc(_nodeport_svc_json())
         if "ocirepository,kustomization" in cmd:
             return _proc(_flux_json(all_ready=True))
-        if "deployments,statefulsets" in cmd:
+        if "deployments,statefulsets,daemonsets" in cmd:
             return _proc(_controllers_json(web_ready=0))
         if "pods" in cmd:
             return _proc(_pods_json(failing=True))
@@ -462,6 +462,28 @@ def test_route_probes_over_local_http_server(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize(("number_ready", "ready"), [(3, True), (1, False)])
+def test_extract_workloads_counts_daemonset_pods_per_node(number_ready: int, ready: bool) -> None:
+    gateway = {
+        "kind": "DaemonSet",
+        "metadata": {"name": "mvc-ingressgateway", "namespace": "mvc"},
+        "spec": {"selector": {"matchLabels": {"app": "mvc-ingressgateway"}}},
+        "status": {"desiredNumberScheduled": 3, "numberReady": number_ready},
+    }
+    pod = {
+        "metadata": {
+            "name": "mvc-ingressgateway-x1",
+            "namespace": "mvc",
+            "labels": {"app": "mvc-ingressgateway"},
+            "ownerReferences": [{"kind": "DaemonSet", "name": "mvc-ingressgateway"}],
+        },
+        "status": {"phase": "Running"},
+    }
+    (w,) = extract_workloads({"items": [gateway]}, {"items": [pod]}, namespaces=["mvc"])
+    assert (w.kind, w.ready_replicas, w.desired_replicas, w.ready) == ("DaemonSet", number_ready, 3, ready)
+    assert ready or w.message
 
 
 def test_parse_helpers_and_markdown_rendering() -> None:
