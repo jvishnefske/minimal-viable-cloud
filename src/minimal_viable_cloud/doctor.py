@@ -230,7 +230,10 @@ def run_doctor(
         check_binary(
             "istioctl",
             required=False,
-            hint="Optional for offline/live mesh analysis: install istioctl or run `nix shell nixpkgs#istioctl`.",
+            hint=(
+                "Needed by `mvc bootstrap` to render Istio into the mvc-infra artifact, and for mesh analysis:"
+                " install istioctl or run `nix shell nixpkgs#istioctl`."
+            ),
             path_env=path_env,
         ),
         check_binary(

@@ -21,12 +21,6 @@ variable "node_count" {
   }
 }
 
-variable "enable_istio" {
-  type        = bool
-  default     = true
-  description = "Install the Istio service mesh control plane (istiod) with OTel tracing and mTLS support."
-}
-
 variable "proxmox_endpoint" {
   type        = string
   description = "Proxmox VE API endpoint URL (e.g. https://127.0.0.1:8006/api2/json)."

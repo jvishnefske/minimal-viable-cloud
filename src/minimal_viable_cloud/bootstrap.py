@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
@@ -14,6 +15,7 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, Field, model_validator
 
+from minimal_viable_cloud.infra_artifact import INFRA_KUSTOMIZATIONS
 from minimal_viable_cloud.templates import copy_templates_tree, read_template_text
 
 OsChoice = Literal["nixos", "fedora-coreos", "ubuntu-core"]
@@ -54,7 +56,6 @@ class ClusterConfig(BaseModel):
     control_plane_count: int = Field(ge=1)
     worker_count: int = Field(ge=0)
     overlay: str = Field(min_length=1)
-    enable_istio: bool = True
     oci_registry: str = Field(default=DEFAULT_OCI_REGISTRY, min_length=1)
     oci_tag: str = Field(default=DEFAULT_OCI_TAG, min_length=1)
     terraform_dir: str = "iac/terraform"
@@ -123,7 +124,6 @@ def build_example_tfvars(config: ClusterConfig) -> dict[str, object]:
     payload: dict[str, object] = {
         # HA is a node count of the one fedora_coreos module, not a separate Terraform variant.
         "os_variant": config.os,
-        "enable_istio": config.enable_istio,
         "proxmox_endpoint": "https://<PVE_HOST>:8006/api2/json",
         "proxmox_username": "root@pam",
         "proxmox_password_file": "/path/to/proxmox_password.txt",
@@ -307,7 +307,8 @@ def build_bootstrap_commands(
     return [
         _tofu_init_cmd(tofu_bin, tf_dir, plugin_dir),
         [tofu_bin, f"-chdir={tf_dir}", "apply", _TOFU_INPUT_FALSE, "-auto-approve", f"-var-file={var_file}"],
-        ["kubectl", "kustomize", str(cluster_dir / "manifests" / "infra"), "-o", str(infra_dir / "all.yaml")],
+        # Istio CRDs + istiod + platform in one artifact; Flux installs them in order.
+        [sys.executable, "-m", "minimal_viable_cloud.infra_artifact", str(cluster_dir / "manifests"), str(infra_dir)],
         ["kubectl", "kustomize", str(cluster_dir / config.overlay), "-o", str(app_dir / "all.yaml")],
         [
             "flux",
@@ -332,7 +333,7 @@ def build_bootstrap_commands(
         ["kubectl", "apply", "-f", str(cluster_dir / "gitops" / "flux-infra.yaml")],
         ["kubectl", "apply", "-f", str(cluster_dir / "gitops" / "flux-app.yaml")],
         ["flux", "reconcile", "source", "oci", "mvc-infra", "--timeout=3m"],
-        ["flux", "reconcile", "kustomization", "mvc-infra", "--with-source", "--timeout=5m"],
+        *(["flux", "reconcile", "kustomization", name, "--timeout=5m"] for name in INFRA_KUSTOMIZATIONS),
         ["flux", "reconcile", "source", "oci", "mvc-app", "--timeout=3m"],
         ["flux", "reconcile", "kustomization", "mvc-app", "--with-source", "--timeout=5m"],
     ]
