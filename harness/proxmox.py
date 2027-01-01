@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import atexit
+import collections
 import ctypes
 import logging
+import math
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -13,6 +16,8 @@ import socket
 import string
 import subprocess
 import textwrap
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +63,57 @@ log = logging.getLogger(__name__)
 AIRGAP_SERVER_SOURCE = Path(__file__).resolve().parent / "airgap_http_server.py"
 PVE_ROOT_SSH = "root@127.0.0.1"
 PVE_TLS_DIR = "/etc/mvc-airgap"
+
+# Bash helpers for the Ceph bring-up script. ``ceph_wait`` re-runs a check on every ``ceph -w``
+# cluster-log line AND at least every RECHECK_S seconds: PG state changes (e.g. to active+clean)
+# are not written to the cluster log, so a wait that re-checks only on new ``ceph -w`` lines can
+# miss a healthy cluster and time out. The cadence is a ``read -t`` bound on the watch stream,
+# not a sleep; if ``ceph -w`` ends, the cadence continues on an idle fd. The watcher is always
+# killed and its fd closed so no orphan keeps the SSH channel open.
+CEPH_RECHECK_S = 5
+CEPH_WAIT_SH = textwrap.dedent(
+    """\
+    # Match captured output: `cmd | grep -q` under pipefail can fail on the producer's SIGPIPE.
+    ceph_osd_up() { [[ $(ceph osd stat) =~ 1\\ up.*1\\ in ]]; }
+    ceph_pgs_clean() { [[ $(ceph -s) == *active+clean* ]]; }
+    # usage: ceph_wait TIMEOUT_S RECHECK_S CHECK_FN
+    ceph_wait() {
+      local -
+      set +x
+      local timeout_s=$1 recheck_s=$2 check=$3 end rc watch_fd watch_pid _line
+      end=$((SECONDS + timeout_s))
+      "$check" && return 0
+      exec {watch_fd}< <(exec ceph -w 2>/dev/null)
+      watch_pid=$!
+      while :; do
+        if "$check"; then rc=0; break; fi
+        if [ "$SECONDS" -ge "$end" ]; then rc=1; break; fi
+        if read -r -t "$recheck_s" _line <&"$watch_fd"; then
+          :
+        elif [ $? -le 128 ]; then
+          # ceph -w ended (EOF): keep the re-check cadence on an fd that never delivers data.
+          exec {watch_fd}<&-
+          exec {watch_fd}<> <(:)
+        fi
+      done
+      exec {watch_fd}<&-
+      kill "$watch_pid" 2>/dev/null || true
+      wait "$watch_pid" 2>/dev/null || true
+      [ "$rc" -eq 0 ] || echo "ceph_wait: $check not satisfied within ${timeout_s}s" >&2
+      return "$rc"
+    }
+    """
+)
+
+
+# ssh failures a fresh port cannot fix: raise at once instead of retrying until the deadline.
+_FATAL_SSH_ERRORS = re.compile(
+    r"Permission denied|Host key verification failed|Could not resolve|Bad (?:local|remote) forwarding"
+)
+
+
+class _RetryableForwardError(Exception):
+    """One SSH port-forward attempt failed in a way a new port or connection may fix."""
 
 
 def _generate_random_password(length: int = 24) -> str:
@@ -335,8 +391,40 @@ class ProxmoxHarness:
             )
         return res
 
-    def start_port_forward(self, target_host: str, target_port: int) -> tuple[int, subprocess.Popen[bytes]]:
-        local_port = pick_free_port()
+    def start_port_forward(
+        self,
+        target_host: str,
+        target_port: int,
+        *,
+        timeout_s: float = 45.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> tuple[int, subprocess.Popen[bytes]]:
+        """Forward a free local port to ``target_host:target_port`` through the Proxmox node.
+
+        ``pick_free_port`` releases its probe socket before ssh binds, and an ssh forwarder can die
+        right after logging "Local forwarding listening" (seen under heavy host load as
+        ConnectionRefused on the local port). Either way the attempt is torn down and retried on a
+        fresh port until ``timeout_s``; failures that a retry cannot fix (e.g. auth) raise at once.
+        """
+        deadline = clock() + timeout_s
+        failures: list[str] = []
+        while True:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Timed out establishing SSH port forward to {target_host}:{target_port} "
+                    f"within {timeout_s}s; attempts: {'; '.join(failures) or 'none'}"
+                )
+            local_port = pick_free_port()
+            try:
+                return local_port, self._start_port_forward_once(local_port, target_host, target_port, remaining)
+            except _RetryableForwardError as exc:
+                failures.append(f"127.0.0.1:{local_port}: {exc}")
+                log.warning("SSH port forward attempt failed, retrying on a new port: %s", failures[-1])
+
+    def _start_port_forward_once(
+        self, local_port: int, target_host: str, target_port: int, timeout_s: float
+    ) -> subprocess.Popen[bytes]:
         proc = subprocess.Popen(
             [
                 "ssh",
@@ -356,27 +444,31 @@ class ProxmoxHarness:
             stderr=subprocess.PIPE,
         )
         self._port_forwards.append(proc)
+        assert proc.stderr is not None
+        seen: collections.deque[str] = collections.deque(maxlen=20)
+        stage = "waiting for ssh to report the local listener"
         try:
-            assert proc.stderr is not None
             wait_for_log(
                 proc.stderr,
                 r"Local forwarding listening on|Entering interactive session",
-                timeout_s=15,
+                timeout_s=min(15.0, timeout_s),
+                on_line=seen.append,
             )
-            drain_stream_async(proc.stderr)
+            # The log line means ssh listened once; probe that the listener is still there.
+            stage = "probing the local listener"
             with socket.create_connection(("127.0.0.1", local_port), timeout=5):
-                return local_port, proc
-        except Exception as exc:
-            if proc.poll() is not None:
-                rem = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-                self.stop_port_forward(proc)
-                raise RuntimeError(f"SSH port forward failed: {exc} {rem}".strip()) from exc
+                pass
+        except OSError as exc:  # TimeoutError, ConnectionRefusedError, ...
             self.stop_port_forward(proc)
-            if isinstance(exc, TimeoutError):
-                raise TimeoutError(
-                    f"Timed out waiting for SSH port forward 127.0.0.1:{local_port} -> {target_host}:{target_port}"
-                ) from exc
-            raise
+            exit_code = proc.poll()
+            rest = proc.stderr.read().decode("utf-8", errors="replace")
+            detail = " | ".join([*seen, *rest.splitlines()][-10:])
+            message = f"{type(exc).__name__} {stage} (ssh exit={exit_code}); ssh stderr: {detail}"
+            if _FATAL_SSH_ERRORS.search(detail):
+                raise RuntimeError(f"SSH port forward failed: {message}") from exc
+            raise _RetryableForwardError(message) from exc
+        drain_stream_async(proc.stderr)
+        return proc
 
     def stop_port_forward(self, proc: subprocess.Popen[bytes]) -> None:
         if proc in self._port_forwards:
@@ -387,32 +479,56 @@ class ProxmoxHarness:
         if self._qemu_proc and self._qemu_proc.poll() is not None:
             raise RuntimeError(f"Proxmox QEMU exited unexpectedly with code {self._qemu_proc.returncode}")
 
-    def _wait_pve_ssh(self, timeout_s: int = 240) -> None:
+    def _pve_ssh_ready(self, timeout_s: float) -> bool:
+        try:
+            r = self.pve_ssh("echo pve-ssh-ok", check=False, timeout=max(1, min(10, math.ceil(timeout_s))))
+        except subprocess.TimeoutExpired:
+            return False
+        return r.returncode == 0 and "pve-ssh-ok" in r.stdout
+
+    def _wait_pve_ssh(
+        self,
+        timeout_s: float = 240,
+        *,
+        recheck_s: float = 5.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Wait for root SSH on the Proxmox VM, bounded only by ``timeout_s``.
+
+        After the serial ``login:`` prompt, each failed SSH attempt is retried on the next serial
+        console output or after ``recheck_s`` of console silence, whichever comes first. The
+        deadline, not an attempt count, ends the wait, so a chatty console cannot exhaust it early.
+        """
         serial_log = self.session_dir / "pve-serial.log"
+        deadline = clock() + timeout_s
         wait_for_file_log(
             serial_log,
             r"login:",
             timeout_s=timeout_s,
+            clock=clock,
             abort_check=self._check_qemu_alive,
         )
-        offset = serial_log.stat().st_size if serial_log.exists() else 0
-        for _ in range(20):
+        attempts = 0
+        while True:
             self._check_qemu_alive()
+            offset = serial_log.stat().st_size if serial_log.exists() else 0
+            attempts += 1
+            if self._pve_ssh_ready(deadline - clock()):
+                return
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise TimeoutError(f"Timed out waiting for Proxmox VE SSH within {timeout_s}s ({attempts} attempts)")
             try:
-                r = self.pve_ssh("echo pve-ssh-ok", check=False, timeout=10)
-                if r.returncode == 0 and "pve-ssh-ok" in r.stdout:
-                    return
-            except subprocess.TimeoutExpired:
-                pass
-            wait_for_file_log(
-                serial_log,
-                r".+",
-                timeout_s=timeout_s,
-                start_offset=offset,
-                abort_check=self._check_qemu_alive,
-            )
-            offset = serial_log.stat().st_size if serial_log.exists() else offset
-        raise TimeoutError("Timed out waiting for Proxmox VE SSH")
+                wait_for_file_log(
+                    serial_log,
+                    r".+",
+                    timeout_s=min(recheck_s, remaining),
+                    start_offset=offset,
+                    clock=clock,
+                    abort_check=self._check_qemu_alive,
+                )
+            except TimeoutError:
+                pass  # quiet console: re-check SSH on the cadence
 
     def _wait_pve_services(self, timeout_s: int = 180) -> None:
         log.info("Waiting for Proxmox VE services (pve-cluster, pvedaemon, pveproxy)...")
@@ -705,7 +821,7 @@ class ProxmoxHarness:
 
     def _configure_ceph(self) -> None:
         log.info("Initializing Ceph cluster + OSD + RBD pool '%s' on Proxmox VE...", CEPH_POOL_NAME)
-        ceph_setup = textwrap.dedent(
+        ceph_setup = CEPH_WAIT_SH + textwrap.dedent(
             f"""\
             set -euxo pipefail
             lsblk -o NAME,SIZE,TYPE
@@ -745,18 +861,7 @@ class ProxmoxHarness:
 
             pveceph osd create /dev/vdb
 
-            if ! ceph osd stat | grep -qE '1 up.*1 in'; then
-              timeout 120 bash -c '
-                exec 3< <(exec ceph -w)
-                pid=$!
-                trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
-                while read -r _line <&3; do
-                  ceph osd stat | grep -qE "1 up.*1 in" && exit 0
-                done
-                exit 1
-              '
-            fi
-            ceph osd stat | grep -qE '1 up.*1 in'
+            ceph_wait 120 {CEPH_RECHECK_S} ceph_osd_up
 
             pveceph pool create {CEPH_POOL_NAME} --size 1 --min_size 1 --pg_num 32 --add_storages 1
             ceph osd pool set {CEPH_POOL_NAME} size 1 --yes-i-really-mean-it
@@ -764,23 +869,13 @@ class ProxmoxHarness:
             pvesm status | grep -q '^{CEPH_STORAGE_ID} ' || \
               pvesm add rbd {CEPH_STORAGE_ID} --pool {CEPH_POOL_NAME} --content images,rootdir --krbd 0
 
-            if ! ceph -s | grep -q 'active+clean'; then
-              timeout 60 bash -c '
-                exec 3< <(exec ceph -w)
-                pid=$!
-                trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
-                while read -r _line <&3; do
-                  ceph -s | grep -q "active+clean" && exit 0
-                done
-                exit 1
-              '
-            fi
+            ceph_wait 120 {CEPH_RECHECK_S} ceph_pgs_clean
 
             ceph -s
             pvesm status
             """
         )
-        res = self.pve_ssh(ceph_setup, timeout=360)
+        res = self.pve_ssh(ceph_setup, timeout=480)
         log.info("Ceph initialized successfully:\n%s", "\n".join(res.stdout.splitlines()[-20:]))
 
         storages = self.api_get(f"/nodes/{PVE_HOSTNAME}/storage")
