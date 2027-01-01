@@ -1,0 +1,9 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Flux objects (flux-system) for the signed, ordered CloudNativePG example: operator artifact
+# first, database artifact after it is Ready. Apply to a cluster that runs Flux's
+# source-controller and kustomize-controller, after creating Secret `mvc-examples-cosign`
+# (cosign public key) and, for private registries, a pull Secret. See docs/flux-oci-examples.md.
+resources:
+  - cnpg-operator.yaml
+  - example-db.yaml

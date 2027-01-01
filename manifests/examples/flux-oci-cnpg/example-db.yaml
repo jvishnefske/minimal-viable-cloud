@@ -1,0 +1,47 @@
+# Flux source + Kustomization for the example database artifact
+# (`kubectl kustomize manifests/examples/cnpg-postgres/cluster`). It depends on `cnpg-operator`.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: example-db
+  namespace: flux-system
+spec:
+  interval: 10m
+  url: oci://ghcr.io/jvishnefske/mvc-example-db
+  ref:
+    tag: "v1"
+  verify:
+    provider: cosign
+    secretRef:
+      name: mvc-examples-cosign
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: example-db
+  namespace: flux-system
+spec:
+  # Not applied until the operator Kustomization is Ready (CRDs + controller + webhook).
+  dependsOn:
+    - name: cnpg-operator
+  interval: 10m
+  retryInterval: 1m
+  # Volume provisioning and three sequential instance bootstraps can take several minutes.
+  timeout: 15m
+  path: ./
+  prune: true
+  sourceRef:
+    kind: OCIRepository
+    name: example-db
+  # Gate readiness on the database itself, not on the one-shot psql smoke Job.
+  healthChecks:
+    - apiVersion: postgresql.cnpg.io/v1
+      kind: Cluster
+      name: example-pg
+      namespace: example-db
+  healthCheckExprs:
+    - apiVersion: postgresql.cnpg.io/v1
+      kind: Cluster
+      # exists() rather than all(): an empty condition list must not count as Ready. Anything
+      # else stays InProgress until the Kustomization timeout.
+      current: has(status.conditions) && status.conditions.exists(e, e.type == 'Ready' && e.status == 'True')

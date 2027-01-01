@@ -20,6 +20,9 @@ env:
   FLUX_SHA256: bb8d4e122bbd22224ecbbd519e0ef65d74e2468410f4293ad56926d1db769544
   ISTIO_VERSION: 1.31.3
   ISTIO_SHA256: 382c3004ce2e9c5ed3064b092ae0da7f6bbe30c766a1be282f45725add004860
+  # Signs the Flux OCI example artifacts (tests/test_kind_flux_cnpg.py); key-based, no Rekor upload.
+  COSIGN_VERSION: v3.1.7
+  COSIGN_SHA256: 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
   GHCR_OWNER: jvishnefske
   KIND_CLUSTER_NAME: mvc-e2e
 
@@ -84,9 +87,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/mvc-tools
-          key: mvc-tools-${{ env.KIND_VERSION }}-${{ env.FLUX_VERSION }}-${{ env.ISTIO_VERSION }}-${{ hashFiles('ci/images.lock') }}
+          key: mvc-tools-${{ env.KIND_VERSION }}-${{ env.FLUX_VERSION }}-${{ env.ISTIO_VERSION }}-${{ env.COSIGN_VERSION }}-${{ hashFiles('ci/images.lock') }}
 
-      - name: Install kind, flux, and istioctl from GitHub Releases
+      - name: Install kind, flux, istioctl, and cosign from GitHub Releases
         if: ${{ steps.fork-guard.outcome == 'skipped' }}
         run: |
           set -euo pipefail
@@ -122,7 +125,16 @@ jobs:
             install -m 0755 "$tmp/istioctl" "$tools_dir/istioctl"
           fi
 
+          if [ ! -x "$tools_dir/cosign" ]; then
+            curl --proto '=https' --tlsv1.2 -fsSL \
+              "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64" \
+              -o "$tmp/cosign"
+            echo "${COSIGN_SHA256}  $tmp/cosign" | sha256sum -c -
+            install -m 0755 "$tmp/cosign" "$tools_dir/cosign"
+          fi
+
           echo "$tools_dir" >> "$GITHUB_PATH"
+          "$tools_dir/cosign" version
           "$tools_dir/kind" version
           "$tools_dir/flux" --version
           "$tools_dir/istioctl" version --remote=false
@@ -255,6 +267,9 @@ jobs:
             kubectl --request-timeout=15s -n flux-system get ocirepository,kustomization -o yaml
             kubectl --request-timeout=15s -n mvc get events --sort-by=.lastTimestamp
             kubectl --request-timeout=15s -n mvc describe pods
+            kubectl --request-timeout=15s -n cnpg-system get pods -o wide
+            kubectl --request-timeout=15s -n example-db get cluster,pods,jobs -o wide
+            kubectl --request-timeout=15s -n example-db get events --sort-by=.lastTimestamp
             istioctl analyze -A --timeout=20s || true
             istioctl proxy-status || true
           else
