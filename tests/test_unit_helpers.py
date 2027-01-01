@@ -20,7 +20,7 @@ from services.build_oci import (
     build_docker_archive,
     read_docker_archive_repo_tags,
 )
-from tests.iac_helpers import assert_istio_sidecars_ready, build_tf_vars, rewrite_kubeconfig_server
+from tests.iac_helpers import build_tf_vars, rewrite_kubeconfig_server
 
 
 def _sample_complete_trace(distro: str) -> dict:
@@ -45,7 +45,8 @@ def _sample_complete_trace(distro: str) -> dict:
             {
                 "resource": {
                     "attributes": [
-                        {"key": "service.name", "value": {"stringValue": "time-interval-client.mvc"}},
+                        # Ambient: the namespace waypoint emits one proxy span per service hop.
+                        {"key": "service.name", "value": {"stringValue": "waypoint.mvc"}},
                         {"key": "istio.mesh_id", "value": {"stringValue": "cluster.local"}},
                     ]
                 },
@@ -55,25 +56,11 @@ def _sample_complete_trace(distro: str) -> dict:
                             {
                                 "name": "time-interval-server.mvc.svc.cluster.local:8081/*",
                                 "attributes": [{"key": "component", "value": {"stringValue": "proxy"}}],
-                            }
-                        ]
-                    }
-                ],
-            },
-            {
-                "resource": {
-                    "attributes": [
-                        {"key": "service.name", "value": {"stringValue": "time-interval-server.mvc"}},
-                        {"key": "istio.mesh_id", "value": {"stringValue": "cluster.local"}},
-                    ]
-                },
-                "scopeSpans": [
-                    {
-                        "spans": [
+                            },
                             {
                                 "name": "time-server.mvc.svc.cluster.local:8080/*",
                                 "attributes": [{"key": "component", "value": {"stringValue": "proxy"}}],
-                            }
+                            },
                         ]
                     }
                 ],
@@ -89,24 +76,6 @@ def _sample_complete_trace(distro: str) -> dict:
                     {
                         "spans": [
                             {"name": "interval.v1.TimeIntervalService/GetInterval", "attributes": []},
-                        ]
-                    }
-                ],
-            },
-            {
-                "resource": {
-                    "attributes": [
-                        {"key": "service.name", "value": {"stringValue": "time-server.mvc"}},
-                        {"key": "istio.mesh_id", "value": {"stringValue": "cluster.local"}},
-                    ]
-                },
-                "scopeSpans": [
-                    {
-                        "spans": [
-                            {
-                                "name": "time-server.mvc.svc.cluster.local:8080/*",
-                                "attributes": [{"key": "component", "value": {"stringValue": "proxy"}}],
-                            }
                         ]
                     }
                 ],
@@ -186,61 +155,26 @@ def test_build_tf_vars_ha_is_node_count_of_fedora_coreos(tmp_path: Path) -> None
 
 
 @pytest.mark.unit
-def test_assert_istio_sidecars_ready_ignores_terminating_and_checks_native_sidecar() -> None:
-    pods = [
-        # Terminating pod for time-server should be ignored
-        {
-            "metadata": {"labels": {"app": "time-server"}, "deletionTimestamp": "2026-12-25T00:00:00Z"},
-            "status": {"containerStatuses": [{"name": "time-server", "ready": False}]},
-        },
-        {
-            "metadata": {"labels": {"app": "time-server"}},
-            "status": {
-                "containerStatuses": [{"name": "time-server", "ready": True}],
-                "initContainerStatuses": [{"name": "istio-proxy", "ready": True}],
-            },
-        },
-        {
-            "metadata": {"labels": {"app": "time-interval-server"}},
-            "status": {
-                "containerStatuses": [
-                    {"name": "time-interval-server", "ready": True},
-                    {"name": "istio-proxy", "ready": True},
-                ],
-            },
-        },
-        {
-            "metadata": {"labels": {"app": "time-interval-client"}},
-            "status": {
-                "containerStatuses": [{"name": "time-interval-client", "ready": True}],
-                "initContainerStatuses": [{"name": "istio-proxy", "ready": True}],
-            },
-        },
-    ]
-    assert_istio_sidecars_ready(pods)
-
-    with pytest.raises(AssertionError, match="No active"):
-        assert_istio_sidecars_ready(pods[:1], apps=("time-server",))
-
-
-@pytest.mark.unit
 def test_extract_and_verify_per_hop_istio_trace() -> None:
     trace = _sample_complete_trace("fedora-coreos")
     summary = extract_trace_details(trace)
     assert trace_matches_istio_and_rpc(summary, "fedora-coreos") is True
     assert trace_matches_istio_and_rpc(summary, "ubuntu-core") is False
 
-    # Removing the second-hop Envoy span must fail the stricter Istio check
+    # Removing the second-hop waypoint span must fail the stricter Istio check
     trace_missing_hop = _sample_complete_trace("fedora-coreos")
-    trace_missing_hop["batches"] = [
-        b
-        for b in trace_missing_hop["batches"]
-        if not any(
-            a["key"] == "service.name" and a["value"].get("stringValue") == "time-server.mvc"
-            for a in b["resource"]["attributes"]
-        )
-    ]
+    for batch in trace_missing_hop["batches"]:
+        for scope in batch["scopeSpans"]:
+            scope["spans"] = [s for s in scope["spans"] if s["name"] != "time-server.mvc.svc.cluster.local:8080/*"]
     assert trace_matches_istio_and_rpc(extract_trace_details(trace_missing_hop), "fedora-coreos") is False
+
+    # Hop spans from a non-waypoint proxy (e.g. old per-pod sidecars) do not satisfy the ambient check
+    trace_sidecar = _sample_complete_trace("fedora-coreos")
+    for batch in trace_sidecar["batches"]:
+        for attr in batch["resource"]["attributes"]:
+            if attr["value"].get("stringValue") == "waypoint.mvc":
+                attr["value"]["stringValue"] = "time-interval-client.mvc"
+    assert trace_matches_istio_and_rpc(extract_trace_details(trace_sidecar), "fedora-coreos") is False
 
 
 @pytest.mark.unit

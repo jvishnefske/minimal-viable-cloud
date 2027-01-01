@@ -23,13 +23,13 @@ import requests
 from harness.config import MANIFESTS_DIR
 from harness.images import pick_free_port
 from harness.kind_ci import (
-    MESH_APPS,
+    MESH_PROXIES,
     assert_istio_version_synced,
-    assert_mesh_pods_injected_2_of_2,
+    assert_mesh_pods_ambient,
     assert_proxies_synced,
     render_ghcr_flux_manifests,
 )
-from harness.observability import wait_for_istio_metrics, wait_for_otel_trace
+from harness.observability import ISTIO_MTLS_PROMQL, wait_for_istio_metrics, wait_for_otel_trace
 from minimal_viable_cloud.infra_artifact import INFRA_KUSTOMIZATIONS, render_infra_artifact
 
 log = logging.getLogger(__name__)
@@ -138,7 +138,7 @@ def _wait_for_proxies_synced(timeout_s: float = 90.0) -> None:
     while time.monotonic() < deadline:
         raw_json = _run(["istioctl", "proxy-status", "-o", "json"], timeout=30)
         try:
-            assert_proxies_synced(raw_json, namespace="mvc", expected_apps=MESH_APPS)
+            assert_proxies_synced(raw_json, namespace="mvc", expected_apps=MESH_PROXIES)
             return
         except AssertionError as exc:
             last_err = exc
@@ -202,24 +202,21 @@ def _assert_port_forward_services() -> None:
 
 def _assert_prometheus_mtls_requests(grafana_port: int) -> None:
     url = f"http://127.0.0.1:{grafana_port}/api/datasources/proxy/uid/prometheus/api/v1/query"
-    query = (
-        'sum(istio_requests_total{reporter="destination",'
-        'destination_workload=~"time-.*",connection_security_policy="mutual_tls"})'
-    )
-    resp = requests.get(url, params={"query": query}, timeout=10)
+    # In ambient, ztunnel terminates mTLS, so it is the one that reports connection_security_policy.
+    resp = requests.get(url, params={"query": ISTIO_MTLS_PROMQL}, timeout=10)
     assert resp.status_code == 200, f"Prometheus mTLS query failed: {resp.status_code} {resp.text}"
     result = resp.json().get("data", {}).get("result", [])
-    assert result, f"Expected mutual_tls Istio requests > 0, got empty result: {resp.text}"
-    assert float(result[0]["value"][1]) > 0, f"Expected mutual_tls Istio requests > 0, got {result}"
+    assert result, f"Expected mutual_tls ztunnel connections > 0, got empty result: {resp.text}"
+    assert float(result[0]["value"][1]) > 0, f"Expected mutual_tls ztunnel connections > 0, got {result}"
 
 
 def test_kind_flux_istio_observability_e2e(tmp_path: Path) -> None:
     """Deploy infra + app via Flux OCI on GHCR and verify Istio, services, Prometheus, and Tempo."""
     _deploy_flux_oci_from_ghcr(tmp_path)
 
-    # 1. Sidecar injection (2/2 containers ready) and STRICT mTLS policy
+    # 1. Ambient mesh membership (ztunnel-captured, no sidecar) and STRICT mTLS policy
     pods = json.loads(_run(["kubectl", "-n", "mvc", "get", "pods", "-o", "json"], timeout=30))["items"]
-    assert_mesh_pods_injected_2_of_2(pods)
+    assert_mesh_pods_ambient(pods)
 
     mtls_mode = _run(
         [
@@ -238,7 +235,7 @@ def test_kind_flux_istio_observability_e2e(tmp_path: Path) -> None:
 
     # 2. Live istioctl validation (fail on any Warning or Error; install ran with --verify)
     version_json = _run(["istioctl", "version", "-o", "json"], timeout=60)
-    istio_ver = assert_istio_version_synced(version_json, namespace="mvc", expected_apps=MESH_APPS)
+    istio_ver = assert_istio_version_synced(version_json, namespace="mvc", expected_apps=MESH_PROXIES)
     log.info("istioctl version verified control plane + data plane at %s", istio_ver)
     _run(["istioctl", "analyze", "-A", "--failure-threshold", "Warning"], timeout=60)
     proxy_table = _run(["istioctl", "proxy-status"], timeout=30)
@@ -259,7 +256,7 @@ def test_kind_flux_istio_observability_e2e(tmp_path: Path) -> None:
         wait_for_istio_metrics(grafana_port, generate_traffic=_call_interval_client_once, timeout_s=240)
         _assert_prometheus_mtls_requests(grafana_port)
 
-    # 5. Tempo trace spans time-interval-client, time-interval-server, time-server, and Envoy sidecar hops
+    # 5. Tempo trace spans time-interval-client, time-interval-server, time-server, and per-hop waypoint spans
     with _port_forward("mvc", "svc/tempo", 3200) as tempo_port:
         trace_id, _ = wait_for_otel_trace(tempo_port, KIND_OVERLAY, trace_id=rpc_trace_id, timeout_s=180)
         assert trace_id == rpc_trace_id

@@ -10,8 +10,9 @@ import yaml
 
 from harness.config import APP_OCI_IMAGES, MANIFESTS_DIR
 from harness.kind_ci import (
+    MESH_APPS,
     assert_istio_version_synced,
-    assert_mesh_pods_injected_2_of_2,
+    assert_mesh_pods_ambient,
     assert_proxies_synced,
     extract_mesh_config_yaml,
     load_image_lock,
@@ -19,6 +20,7 @@ from harness.kind_ci import (
     parse_proxy_status_json,
     render_ghcr_flux_manifests,
 )
+from minimal_viable_cloud.infra_artifact import AMBIENT_ISTIO_IMAGES
 
 pytestmark = pytest.mark.unit
 
@@ -46,8 +48,11 @@ def test_images_lock_matches_repo_manifests_and_config() -> None:
 
     operator = yaml.safe_load((MANIFESTS_DIR / "istio-operator.yaml").read_text(encoding="utf-8"))
     istio_tag = str(operator["spec"]["tag"])
-    assert pins["istio_pilot"].source == f"docker.io/istio/pilot:{istio_tag}"
-    assert pins["istio_proxyv2"].source == f"docker.io/istio/proxyv2:{istio_tag}"
+    # Every image the ambient render uses (plus proxyv2 for gateway/waypoint) is mirrored at the pin.
+    for name in (*sorted(AMBIENT_ISTIO_IMAGES), "proxyv2"):
+        key = "istio_" + name.replace("-", "_")
+        assert pins[key].source == f"docker.io/istio/{name}:{istio_tag}"
+        assert pins[key].load_as == pins[key].source
 
     mirrored_sources = {pin.source for pin in pins.values()}
     for app_img in APP_OCI_IMAGES:
@@ -117,47 +122,29 @@ def test_extract_mesh_config_yaml_contains_otel_provider() -> None:
     assert "otel-tempo" in providers
 
 
-def test_assert_mesh_pods_injected_2_of_2_accepts_regular_and_native_sidecars() -> None:
-    pods = [
-        {
-            "metadata": {"labels": {"app": "time-server"}},
-            "status": {
-                "containerStatuses": [
-                    {"name": "time-server", "ready": True},
-                    {"name": "istio-proxy", "ready": True},
-                ]
-            },
-        },
-        {
-            "metadata": {"labels": {"app": "time-interval-server"}},
-            "status": {
-                "initContainerStatuses": [
-                    {"name": "istio-init", "ready": True},
-                    {"name": "istio-proxy", "ready": True},
-                ],
-                "containerStatuses": [{"name": "time-interval-server", "ready": True}],
-            },
-        },
-        {
-            "metadata": {"labels": {"app": "time-interval-client"}},
-            "status": {
-                "containerStatuses": [
-                    {"name": "time-interval-client", "ready": True},
-                    {"name": "istio-proxy", "ready": True},
-                ]
-            },
-        },
-    ]
-    assert_mesh_pods_injected_2_of_2(pods)
+def _ambient_pod(app: str, *, redirected: bool = True, extra: tuple[str, ...] = (), ready: bool = True) -> dict:
+    annotations = {"ambient.istio.io/redirection": "enabled"} if redirected else {}
+    names = (app, *extra)
+    return {
+        "metadata": {"name": f"{app}-abc", "labels": {"app": app}, "annotations": annotations},
+        "status": {"containerStatuses": [{"name": n, "ready": ready} for n in names]},
+    }
 
-    uninjected = [
-        {
-            "metadata": {"labels": {"app": "time-server"}},
-            "status": {"containerStatuses": [{"name": "time-server", "ready": True}]},
-        }
-    ]
-    with pytest.raises(AssertionError, match="Expected 2 containers"):
-        assert_mesh_pods_injected_2_of_2(uninjected, apps=("time-server",))
+
+def test_assert_mesh_pods_ambient_requires_ztunnel_capture_and_no_sidecar() -> None:
+    terminating = _ambient_pod("time-server", redirected=False, ready=False)
+    terminating["metadata"]["deletionTimestamp"] = "2027-01-01T00:00:00Z"
+    pods = [terminating, *(_ambient_pod(app) for app in MESH_APPS)]
+    assert_mesh_pods_ambient(pods)
+
+    with pytest.raises(AssertionError, match="not captured by ztunnel"):
+        assert_mesh_pods_ambient([_ambient_pod("time-server", redirected=False)], apps=("time-server",))
+    with pytest.raises(AssertionError, match="istio-proxy sidecar"):
+        assert_mesh_pods_ambient([_ambient_pod("time-server", extra=("istio-proxy",))], apps=("time-server",))
+    with pytest.raises(AssertionError, match="not ready"):
+        assert_mesh_pods_ambient([_ambient_pod("time-server", ready=False)], apps=("time-server",))
+    with pytest.raises(AssertionError, match="No active"):
+        assert_mesh_pods_ambient([terminating], apps=("time-server",))
 
 
 def _proxy_status_payload(entries: list[tuple[str, str]]) -> str:
@@ -181,26 +168,23 @@ def _proxy_status_payload(entries: list[tuple[str, str]]) -> str:
 
 
 def test_parse_and_assert_proxies_synced() -> None:
+    # Ambient: the xDS clients are the waypoint, the ingress gateway and ztunnel, not app pods.
     good = _proxy_status_payload(
         [
-            ("time-server-abc.mvc", "SYNCED"),
-            ("time-interval-server-def.mvc", "SYNCED"),
-            ("time-interval-client-ghi.mvc", "SYNCED"),
+            ("waypoint-7d9-abc.mvc", "SYNCED"),
+            ("mvc-ingressgateway-5f-def.mvc", "SYNCED"),
+            ("ztunnel-x1.istio-system", "SYNCED"),
         ]
     )
     parsed = parse_proxy_status_json(good)
-    assert parsed["time-server-abc.mvc"]["CDS"] == "SYNCED"
+    assert parsed["waypoint-7d9-abc.mvc"]["CDS"] == "SYNCED"
     assert_proxies_synced(good)
 
-    stale = _proxy_status_payload(
-        [
-            ("time-server-abc.mvc", "STALE"),
-            ("time-interval-server-def.mvc", "SYNCED"),
-            ("time-interval-client-ghi.mvc", "SYNCED"),
-        ]
-    )
+    stale = _proxy_status_payload([("waypoint-7d9-abc.mvc", "STALE")])
     with pytest.raises(AssertionError, match="STALE"):
         assert_proxies_synced(stale)
+    with pytest.raises(AssertionError, match="Missing proxy-status entry for waypoint"):
+        assert_proxies_synced(_proxy_status_payload([("time-server-abc.mvc", "SYNCED")]))
 
 
 def test_assert_istio_version_synced() -> None:
@@ -209,9 +193,8 @@ def test_assert_istio_version_synced() -> None:
             "clientVersion": {"version": "1.31.3"},
             "meshVersion": [{"Component": "pilot", "Info": {"version": "1.31.3"}}],
             "dataPlaneVersion": [
-                {"ID": "time-server-abc.mvc", "IstioVersion": "1.31.3"},
-                {"ID": "time-interval-server-def.mvc", "IstioVersion": "1.31.3"},
-                {"ID": "time-interval-client-ghi.mvc", "IstioVersion": "1.31.3"},
+                {"ID": "waypoint-7d9-abc.mvc", "IstioVersion": "1.31.3"},
+                {"ID": "ztunnel-x1.istio-system", "IstioVersion": "1.31.3"},
             ],
         }
     )
@@ -228,13 +211,15 @@ def test_assert_istio_version_synced() -> None:
         assert_istio_version_synced(skewed)
 
 
-def test_infra_workloads_use_sidecar_inject_label_and_ha_outlier_detection_valid() -> None:
+def test_infra_workloads_opt_out_of_ambient_and_ha_outlier_detection_valid() -> None:
     for name in ("prometheus", "tempo", "grafana"):
         docs = [d for d in yaml.safe_load_all((MANIFESTS_DIR / "infra" / f"{name}.yaml").read_text("utf-8")) if d]
         dep = next(d for d in docs if d["kind"] == "Deployment")
         pod_meta = dep["spec"]["template"]["metadata"]
-        assert pod_meta.get("labels", {}).get("sidecar.istio.io/inject") == "false"
-        assert "sidecar.istio.io/inject" not in (pod_meta.get("annotations") or {})
+        # Out-of-mesh backends in the ambient `mvc` namespace: not ztunnel-captured, not behind the waypoint.
+        assert pod_meta.get("labels", {}).get("istio.io/dataplane-mode") == "none"
+        svc = next(d for d in docs if d["kind"] == "Service")
+        assert svc["metadata"]["labels"]["istio.io/use-waypoint"] == "none"
 
     ha_docs = [
         d

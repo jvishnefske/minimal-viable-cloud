@@ -15,7 +15,7 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, Field, model_validator
 
-from minimal_viable_cloud.infra_artifact import INFRA_KUSTOMIZATIONS
+from minimal_viable_cloud.infra_artifact import INFRA_KUSTOMIZATIONS, platform_for_os
 from minimal_viable_cloud.templates import copy_templates_tree, read_template_text
 
 OsChoice = Literal["nixos", "fedora-coreos", "ubuntu-core"]
@@ -308,7 +308,15 @@ def build_bootstrap_commands(
         _tofu_init_cmd(tofu_bin, tf_dir, plugin_dir),
         [tofu_bin, f"-chdir={tf_dir}", "apply", _TOFU_INPUT_FALSE, "-auto-approve", f"-var-file={var_file}"],
         # Istio CRDs + istiod + platform in one artifact; Flux installs them in order.
-        [sys.executable, "-m", "minimal_viable_cloud.infra_artifact", str(cluster_dir / "manifests"), str(infra_dir)],
+        [
+            sys.executable,
+            "-m",
+            "minimal_viable_cloud.infra_artifact",
+            str(cluster_dir / "manifests"),
+            str(infra_dir),
+            "--platform",
+            platform_for_os(config.os_variant),
+        ],
         ["kubectl", "kustomize", str(cluster_dir / config.overlay), "-o", str(app_dir / "all.yaml")],
         [
             "flux",

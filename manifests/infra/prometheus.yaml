@@ -28,6 +28,31 @@ subjects:
     name: prometheus
     namespace: mvc
 ---
+# ztunnel (L4 metrics: istio_tcp_*, with connection_security_policy) runs in istio-system.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: prometheus-pod-discovery
+  namespace: istio-system
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: prometheus-pod-discovery
+  namespace: istio-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: prometheus-pod-discovery
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: mvc
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -38,13 +63,15 @@ data:
     global:
       scrape_interval: 5s
     scrape_configs:
-      # Envoy sidecars: Istio injects prometheus.io/* annotations pointing at the
-      # merged app+envoy endpoint on 15020 (outside the STRICT mTLS listener).
+      # Ambient data plane: the waypoint (L7 istio_requests_total, reporter="waypoint") and
+      # the ingress gateway in mvc, ztunnel (L4 istio_tcp_*) in istio-system. Each carries
+      # prometheus.io/* annotations for its 15020 stats port; none of them is ztunnel-captured,
+      # so plain-HTTP scrapes work under STRICT mTLS.
       - job_name: istio-proxies
         kubernetes_sd_configs:
           - role: pod
             namespaces:
-              names: [mvc]
+              names: [mvc, istio-system]
         relabel_configs:
           - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
             action: keep
@@ -74,7 +101,7 @@ spec:
     metadata:
       labels:
         app: prometheus
-        sidecar.istio.io/inject: "false"
+        istio.io/dataplane-mode: none
     spec:
       serviceAccountName: prometheus
       containers:
@@ -109,6 +136,9 @@ kind: Service
 metadata:
   name: prometheus
   namespace: mvc
+  labels:
+    # Out-of-mesh backend: mesh clients reach it directly, not through the waypoint.
+    istio.io/use-waypoint: none
 spec:
   selector:
     app: prometheus

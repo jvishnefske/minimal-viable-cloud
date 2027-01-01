@@ -21,6 +21,7 @@ from harness.config import (
     PVE_OCI_REGISTRY_PORT,
 )
 from harness.images import pick_free_port
+from harness.kind_ci import assert_mesh_pods_ambient
 from harness.observability import (
     capture_grafana_dashboard_screenshot,
     capture_grafana_trace_screenshot,
@@ -31,14 +32,13 @@ from harness.observability import (
 )
 from harness.proxmox import ProxmoxHarness, _terminate_proc
 from harness.waiting import drain_stream_async, wait_for_log
-from minimal_viable_cloud.infra_artifact import INFRA_KUSTOMIZATIONS, render_infra_artifact
+from minimal_viable_cloud.infra_artifact import INFRA_KUSTOMIZATIONS, platform_for_os, render_infra_artifact
 
 log = logging.getLogger(__name__)
 
 # Matches INTERVAL_DELAY_MS configured on time-interval-client deployment
 EXPECTED_INTERVAL_DELAY_MS = 75
 MIN_OBSERVED_DURATION_MS = int(EXPECTED_INTERVAL_DELAY_MS * 0.65)
-MESH_APPS = ("time-server", "time-interval-server", "time-interval-client")
 
 
 def _run(
@@ -126,28 +126,6 @@ def build_tf_vars(
     return payload
 
 
-def assert_istio_sidecars_ready(pods: list[dict[str, Any]], apps: tuple[str, ...] = MESH_APPS) -> None:
-    """Assert each active (non-terminating) app pod has a ready istio-proxy sidecar and ready app container."""
-    for app in apps:
-        matching = [
-            p
-            for p in pods
-            if p.get("metadata", {}).get("labels", {}).get("app") == app
-            and p.get("metadata", {}).get("deletionTimestamp") is None
-        ]
-        assert matching, f"No active (non-terminating) pod found with label app={app} in namespace mvc"
-        pod = matching[0]
-        app_statuses = pod.get("status", {}).get("containerStatuses", [])
-        init_statuses = pod.get("status", {}).get("initContainerStatuses", [])
-        all_statuses = app_statuses + init_statuses
-        proxy_status = next((s for s in all_statuses if s.get("name") == "istio-proxy"), None)
-        assert proxy_status is not None, f"Missing istio-proxy on {app}; statuses={all_statuses}"
-        assert proxy_status.get("ready") is True, f"istio-proxy not ready on {app}: {proxy_status}"
-        assert app_statuses and all(s.get("ready") for s in app_statuses), (
-            f"App container not ready on {app}: {app_statuses}"
-        )
-
-
 def deploy_gitops(
     pve: ProxmoxHarness,
     k8s_env: dict[str, str],
@@ -168,7 +146,7 @@ def deploy_gitops(
             out_dir = work_dir / f"gitless-{name}"
             out_dir.mkdir(parents=True, exist_ok=True)
             if name == "infra":
-                render_infra_artifact(MANIFESTS_DIR, out_dir, env=k8s_env)
+                render_infra_artifact(MANIFESTS_DIR, out_dir, platform=platform_for_os(app_overlay), env=k8s_env)
             else:
                 src = MANIFESTS_DIR / "overlays" / app_overlay
                 (out_dir / "all.yaml").write_text(
@@ -217,6 +195,10 @@ def _log_flux_diagnostics(k8s_env: dict[str, str]) -> None:
     """Log cluster state that explains a Flux reconcile failure (best effort)."""
     for cmd in (
         ["kubectl", "-n", "flux-system", "get", "kustomization", "-o", "yaml"],
+        # A failed apply's message is overwritten by the next attempt's "Progressing"; the
+        # events and the controller log keep it.
+        ["kubectl", "-n", "flux-system", "get", "events", "--sort-by=.lastTimestamp"],
+        ["kubectl", "-n", "flux-system", "logs", "deployment/kustomize-controller", "--tail=40"],
         ["kubectl", "-n", "mvc", "get", "pods", "-o", "wide"],
         ["kubectl", "-n", "mvc", "get", "events", "--sort-by=.lastTimestamp"],
         ["kubectl", "-n", "mvc", "describe", "pods"],
@@ -320,7 +302,7 @@ def run_iac_e2e_test(
         deploy_gitops(pve, k8s_env, work_dir, distro, distro)
 
         pods = json.loads(_run(["kubectl", "-n", "mvc", "get", "pods", "-o", "json"], env=k8s_env, timeout=30))["items"]
-        assert_istio_sidecars_ready(pods)
+        assert_mesh_pods_ambient(pods)
         mtls_mode = _run(
             [
                 "kubectl",
@@ -364,7 +346,7 @@ def run_iac_e2e_test(
         rpc_trace_id = str(rpc_result["trace_id"])
         assert len(rpc_trace_id) == 32, f"Invalid OTel trace_id from RPC call: {rpc_trace_id}"
 
-        # 5. Verify the EXACT RPC trace ID (with all 3 services + per-hop Istio Envoy spans) in Tempo & screenshot Grafana
+        # 5. Verify the EXACT RPC trace ID (with all 3 services + per-hop waypoint Envoy spans) in Tempo & screenshot Grafana
         tempo_port, tempo_fwd = pve.start_port_forward(vm_ip, 30320)
         grafana_port, grafana_fwd = pve.start_port_forward(vm_ip, 30300)
         trace_id, _ = wait_for_otel_trace(
@@ -377,7 +359,7 @@ def run_iac_e2e_test(
         assert trace_id == rpc_trace_id
         screenshot_path = capture_grafana_trace_screenshot(grafana_port, trace_id, distro, k8s_env=k8s_env)
 
-        # 6. Capture container + Envoy sidecar logs evidence screenshot
+        # 6. Capture container + waypoint Envoy logs evidence screenshot
         logs_path = capture_logs_evidence_screenshot(k8s_env, distro, trace_id=trace_id)
         assert logs_path.exists()
 

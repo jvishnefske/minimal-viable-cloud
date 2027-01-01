@@ -23,7 +23,7 @@ Ready to boot your first 1-server cluster on Proxmox + Ceph? Follow [docs/gettin
 
 ## Pre-Merge Cloud Status for Service Repos
 
-Any downstream service repo can get live **pre-merge Cloud Status** (workloads, Istio sidecar injection, `STRICT` mTLS, `istioctl analyze`, VirtualService routes, and HTTP probes through `mvc-ingressgateway`) posted as a Job Summary and sticky PR comment using this repo's GitHub Action:
+Any downstream service repo can get live **pre-merge Cloud Status** (workloads, Istio ambient mesh membership, `STRICT` mTLS, `istioctl analyze`, VirtualService routes, and HTTP probes through `mvc-ingressgateway`) posted as a Job Summary and sticky PR comment using this repo's GitHub Action:
 
 ```yaml
 name: Cloud Status (pre-merge)
@@ -71,9 +71,9 @@ See [docs/topologies.md](docs/topologies.md) for diagrams, failure modes, sizing
 
 ## What Istio Gives You (In Plain Words)
 
-- **Automatic mTLS (`STRICT`):** Every pod gets an Envoy sidecar that encrypts and authenticates pod-to-pod traffic automatically. Your app speaks plain HTTP locally and never manages TLS certificates.
-- **Zero-code telemetry:** Envoy emits Prometheus request metrics, JSON access logs, and OpenTelemetry traces to Tempo + Grafana out of the box.
-- **Built-in resilience:** Retries, timeouts, and outlier detection (circuit breaking) live in `VirtualService` and `DestinationRule`, not copy-pasted into every service.
+- **Automatic mTLS (`STRICT`), no sidecars:** Istio runs in ambient mode. A per-node `ztunnel` encrypts and authenticates pod-to-pod traffic for every pod in a namespace labelled `istio.io/dataplane-mode: ambient`. Pods keep a single container, and your app speaks plain HTTP and never manages TLS certificates.
+- **Zero-code telemetry:** The namespace waypoint (an Envoy proxy that istiod deploys from a Gateway API `Gateway`) emits Prometheus request metrics, JSON access logs, and OpenTelemetry traces to Tempo + Grafana. ztunnel adds L4 connection metrics.
+- **Built-in resilience:** Retries, timeouts, and outlier detection (circuit breaking) live in `VirtualService` and `DestinationRule`; the waypoint enforces them, so they are not copied into every service.
 
 ## Glossary
 
@@ -82,16 +82,17 @@ See [docs/topologies.md](docs/topologies.md) for diagrams, failure modes, sizing
 | **Gitless GitOps** | Reconciling cluster state from versioned OCI artifacts instead of pulling from a Git repo. |
 | **OCI artifact** | A tarball of rendered YAML manifests stored in a container registry alongside container images. |
 | **Flux `OCIRepository`** | Flux resource that polls an OCI registry tag/digest and verifies its integrity before applying. |
-| **Sidecar (`istio-proxy`)** | Envoy proxy injected alongside your app container to handle mTLS, routing, and telemetry. |
-| **mTLS (`STRICT`)** | Mutual TLS where both client and server proxies verify each other's cluster-issued identity. |
+| **Ambient mesh** | Istio without sidecars: `ztunnel` (one per node) carries pod traffic over mTLS; a waypoint adds L7 features. |
+| **Waypoint** | Per-namespace Envoy proxy (`waypoint` in `mvc`) for L7 routing, retries, request metrics and spans. |
+| **mTLS (`STRICT`)** | Mutual TLS where both ends (ztunnels) verify each other's cluster-issued workload identity. |
 | **etcd quorum** | Majority (`floor(N/2) + 1`) of control-plane nodes required for Kubernetes API writes (2 of 3). |
 | **Kustomize overlay** | Environment-specific YAML patches layered on top of shared `manifests/base/`. |
 
 ## Troubleshooting Top 10
 
-1. **Pod shows `1/1` instead of `2/2`:** Namespace is missing `istio-injection: enabled` (or pods started before labeling — run `kubectl rollout restart`).
-2. **Calls fail with TLS / 503 under `STRICT` mTLS:** App code is calling `https://` in-mesh; switch to plain `http` (`host:port` via [services/internal/serviceurl](services/internal/serviceurl/serviceurl.go)) so Envoy originates mTLS.
-3. **No L7 metrics or retries for a new service:** Kubernetes `Service` port lacks `name: http-*` and `appProtocol: http` ([docs/onboarding-istio.md](docs/onboarding-istio.md)).
+1. **Connections reset under `STRICT` mTLS / pod not in the mesh:** The namespace is missing `istio.io/dataplane-mode: ambient`, so ztunnel does not capture the pod (check `kubectl get pod -o jsonpath='{.metadata.annotations.ambient\.istio\.io/redirection}'` prints `enabled`). No restart is needed after labelling.
+2. **Calls fail with TLS / 503 under `STRICT` mTLS:** App code is calling `https://` in-mesh; switch to plain `http` (`host:port` via [services/internal/serviceurl](services/internal/serviceurl/serviceurl.go)) so ztunnel originates mTLS.
+3. **No L7 metrics or retries for a new service:** The Service is not behind the waypoint (namespace needs `istio.io/use-waypoint: waypoint`), or its port lacks `name: http-*` and `appProtocol: http` ([docs/onboarding-istio.md](docs/onboarding-istio.md)).
 4. **Missing spans in Tempo:** App did not forward W3C `traceparent` headers or `OTEL_EXPORTER_OTLP_ENDPOINT` is unset.
 5. **`istioctl analyze` says "No validation issues" on broken YAML:** Pass `--all-namespaces` (or `-n mvc`); offline analysis defaults to `default`.
 6. **Flux `mvc-app` stuck waiting:** `mvc-app` has `dependsOn: mvc-infra`; check `kubectl -n flux-system get kustomization,ocirepository`.

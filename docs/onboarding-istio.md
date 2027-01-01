@@ -6,19 +6,17 @@ You do not need to learn all of Istio to ship services on Minimal Viable Cloud. 
 
 ```mermaid
 flowchart LR
-  subgraph podA["Pod A (time-interval-server)"]
-    appA["App Container (plain HTTP)"] <-->|"localhost"| proxyA["istio-proxy (Envoy sidecar)"]
-  end
-  subgraph podB["Pod B (time-server)"]
-    proxyB["istio-proxy (Envoy sidecar)"] <-->|"localhost"| appB["App Container (plain HTTP)"]
-  end
-  proxyA <-->|"STRICT mTLS (SPIFFE certs from istiod)"| proxyB
+  appA["Pod A: time-interval-server (1 container, plain HTTP)"] --> ztA["ztunnel (node A)"]
+  ztA <-->|"STRICT mTLS / HBONE (SPIFFE certs from istiod)"| wp["waypoint (Envoy, L7)"]
+  wp <-->|"STRICT mTLS / HBONE"| ztB["ztunnel (node B)"]
+  ztB --> appB["Pod B: time-server (1 container, plain HTTP)"]
 ```
 
 1. **Your app speaks plain HTTP.** Never configure TLS certificates or `https://` for service-to-service calls inside the mesh.
-2. **Envoy (`istio-proxy`) handles the network.** When a namespace has `istio-injection: enabled`, Istio injects an Envoy sidecar into every pod. iptables intercepts inbound and outbound traffic transparently.
-3. **`istiod` is the control plane.** It watches Kubernetes Services and Istio CRDs, pushes routing config to Envoy, and mints/rotates short-lived mTLS certificates automatically.
-4. **Telemetry happens per hop.** Because both the caller's and callee's Envoy see HTTP headers (when ports are declared HTTP), Istio emits Prometheus metrics, JSON access logs, and OpenTelemetry trace spans automatically.
+2. **ztunnel handles the network; there are no sidecars.** MVC runs Istio in *ambient* mode. When a namespace has `istio.io/dataplane-mode: ambient`, the istio-cni node agent redirects each pod's traffic to the node's `ztunnel`, which wraps it in mTLS. Pods keep a single container, and labelling a namespace takes effect without restarting pods.
+3. **The waypoint does L7.** `mvc` has a namespace waypoint ([manifests/infra/waypoint.yaml](../manifests/infra/waypoint.yaml); namespace label `istio.io/use-waypoint: waypoint`). Traffic to a Service in `mvc` passes through it, so `VirtualService` retries/routing, `DestinationRule` outlier detection, HTTP request metrics and trace spans come from there.
+4. **`istiod` is the control plane.** It watches Kubernetes Services and Istio CRDs, pushes config to ztunnel and the waypoint, deploys the waypoint from its Gateway API `Gateway`, and mints/rotates short-lived mTLS certificates automatically.
+5. **Telemetry happens per hop, at the waypoint.** For each service hop the waypoint emits one span (named after the destination Service, service name `waypoint.mvc`) and `istio_requests_total{reporter="waypoint"}`. ztunnel adds L4 metrics (`istio_tcp_*`, with `connection_security_policy="mutual_tls"`).
 
 ---
 
@@ -26,8 +24,8 @@ flowchart LR
 
 Everything else in Istio can wait until you actually need it.
 
-### 1. `Namespace` (Sidecar Injection Label)
-Turns the mesh on for every pod created in that namespace. See [manifests/infra/namespace.yaml](../manifests/infra/namespace.yaml):
+### 1. `Namespace` (Ambient Mesh Labels)
+Puts every pod in that namespace in the mesh and sends its Service traffic through the waypoint. See [manifests/infra/namespace.yaml](../manifests/infra/namespace.yaml):
 
 ```yaml
 apiVersion: v1
@@ -35,11 +33,14 @@ kind: Namespace
 metadata:
   name: mvc
   labels:
-    istio-injection: enabled
+    istio.io/dataplane-mode: ambient
+    istio.io/use-waypoint: waypoint
 ```
 
+A pod or Service opts out with the label `istio.io/dataplane-mode: none` (pod) or `istio.io/use-waypoint: none` (Service); MVC does this for Tempo, Prometheus and Grafana.
+
 ### 2. `PeerAuthentication` (mTLS Enforcement)
-Tells Envoy to reject plaintext connections from outside the mesh. MVC enforces `STRICT` across `mvc` in [manifests/infra/istio-mesh.yaml](../manifests/infra/istio-mesh.yaml):
+Tells ztunnel to reject plaintext connections from outside the mesh. MVC enforces `STRICT` mesh-wide in [manifests/infra/istio-mesh.yaml](../manifests/infra/istio-mesh.yaml):
 
 ```yaml
 apiVersion: security.istio.io/v1
@@ -68,7 +69,7 @@ spec:
       mode: ISTIO_MUTUAL
 ```
 
-> Note: For a non-mesh backend that does not run a sidecar (or receives plaintext OTLP like Tempo in [manifests/infra/istio-mesh.yaml](../manifests/infra/istio-mesh.yaml)), a `DestinationRule` can set `tls.mode: DISABLE` for that specific host.
+> Note: For a non-mesh backend (for example one that receives plaintext OTLP, like Tempo in [manifests/infra/istio-mesh.yaml](../manifests/infra/istio-mesh.yaml)), a `DestinationRule` can set `tls.mode: DISABLE` for that specific host.
 
 ### 4. `VirtualService` (Routing, Retries, Timeouts)
 Controls how requests reach a service — retries on transient errors, timeouts, path routing, or traffic splits. See [manifests/base/istio-routing.yaml](../manifests/base/istio-routing.yaml) and [manifests/overlays/fedora-coreos-ha/ha-resilience.yaml](../manifests/overlays/fedora-coreos-ha/ha-resilience.yaml):
@@ -115,7 +116,7 @@ spec:
         - "*"
 ```
 
-*(Bonus: the platform also defines one `Telemetry` resource in [manifests/infra/istio-mesh.yaml](../manifests/infra/istio-mesh.yaml) to wire Envoy access logging, Prometheus metrics, and Tempo tracing — app teams rarely need to edit it.)*
+*(Bonus: the platform also defines one `Telemetry` resource in [manifests/infra/istio-mesh.yaml](../manifests/infra/istio-mesh.yaml) to wire waypoint access logging, Prometheus metrics, and Tempo tracing — app teams rarely need to edit it.)*
 
 ---
 
@@ -159,7 +160,7 @@ Every finding follows the format `<Level> [<Code>] (<Kind> <ns>/<name> <file>:<l
   - `Error [IST0101]`: Referenced `Gateway` or resource not found (e.g. typo in `VirtualService.spec.gateways`).
   - `Error [IST0106]`: Schema validation error (e.g. setting `consecutiveLocalOriginFailures` in `DestinationRule` without `splitExternalLocalOriginErrors: true`).
 - **`Warning`**: Likely unintended behavior (e.g. `Warning [IST0132]`: a `VirtualService` host is not listed on the referenced `Gateway`).
-- **`Info`**: Advisory notices (for example, namespaces without injection enabled).
+- **`Info`**: Advisory notices (for example, namespaces that are not in the mesh).
 
 ---
 
@@ -186,21 +187,21 @@ ports:
 
 **The mistake:** Configuring `TIME_SERVER_URL=https://time-server:8080` or hardcoding `https://` in an HTTP client.
 
-**What happens:** The app initiates TLS inside the pod before the packet reaches Envoy. Envoy sees encrypted bytes instead of HTTP, cannot inspect headers or apply retries, and fails or double-encrypts against `STRICT` mTLS.
+**What happens:** The app initiates TLS itself, so the waypoint sees encrypted bytes instead of HTTP and cannot inspect headers, apply retries, count requests or emit spans.
 
 **The fix:** Pass bare `host:port` env vars (`TIME_SERVER_ADDR=time-server:8080`) and resolve them through [services/internal/serviceurl/serviceurl.go](../services/internal/serviceurl/serviceurl.go), which defaults to `http` and rejects embedded `://` schemes in `*_ADDR`. MVC enforces this in `test_time_services_use_env_driven_service_addrs_without_url_schemes`.
 
-### 3. Missing `istio-injection: enabled` Namespace Label (or Forgetting to Restart Pods)
+### 3. Missing `istio.io/dataplane-mode: ambient` Namespace Label
 
-**The mistake:** Deploying pods into a namespace that does not have `istio-injection: enabled`, or adding the label *after* pods are already running.
+**The mistake:** Deploying pods into a namespace without `istio.io/dataplane-mode: ambient` (or with only the old `istio-injection: enabled`, which MVC no longer relies on).
 
-**What happens:** `kubectl -n mvc get pods` shows `1/1` instead of `2/2` (`app` + `istio-proxy`). Under `STRICT` mTLS, injected pods reject traffic from uninjected pods with connection reset / TLS errors.
-
-**The fix:** Ensure `manifests/infra/namespace.yaml` is reconciled first (`mvc-app` has `dependsOn: mvc-infra` in [iac/gitops/flux-app.yaml.tftpl](../iac/gitops/flux-app.yaml.tftpl)). If you labeled an existing namespace later, restart its workloads (untested):
+**What happens:** ztunnel does not capture the pods, so under `STRICT` mTLS their calls to meshed services are reset, and they get no mesh identity, metrics or traces. A captured pod carries the annotation `ambient.istio.io/redirection: enabled`:
 
 ```bash
-kubectl -n mvc rollout restart deployment
+kubectl -n mvc get pods -o custom-columns='NAME:.metadata.name,AMBIENT:.metadata.annotations.ambient\.istio\.io/redirection'
 ```
+
+**The fix:** Label the namespace (see `manifests/infra/namespace.yaml`, reconciled before apps because `mvc-app` has `dependsOn: mvc-infra` in [iac/gitops/flux-app.yaml.tftpl](../iac/gitops/flux-app.yaml.tftpl)). Ambient capture applies to running pods; no restart is needed.
 
 ### 4. Dropping Trace Headers Between Hops
 

@@ -159,8 +159,11 @@ flux reconcile kustomization mvc-app --with-source --timeout=5m
 ### Step 4: Verify Mesh, RPC, and Observability (untested)
 
 ```bash
-# Confirm every app pod has 2/2 containers (app + istio-proxy)
+# Ambient mesh: app pods run 1/1 (no sidecar) and carry ambient.istio.io/redirection=enabled;
+# the namespace waypoint and the per-node ztunnel carry the mesh traffic
 kubectl -n mvc get pods -o wide
+kubectl -n mvc get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.annotations.ambient\.istio\.io/redirection}{"\n"}{end}'
+kubectl -n istio-system get daemonset ztunnel istio-cni-node
 
 # Confirm STRICT mTLS is active
 kubectl -n mvc get peerauthentication mvc-strict-mtls -o jsonpath='{.spec.mtls.mode}{"\n"}'

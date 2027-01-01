@@ -18,6 +18,7 @@ from pathlib import Path
 
 import yaml
 
+from minimal_viable_cloud.infra_artifact import gateway_api_crds
 from minimal_viable_cloud.status import (
     SYSTEM_NAMESPACES,
     ClusterStatus,
@@ -36,8 +37,8 @@ ISTIO_SHA256 = "382c3004ce2e9c5ed3064b092ae0da7f6bbe30c766a1be282f45725add004860
 
 DEFAULT_CLUSTER_NAME = "mvc-preview"
 DEFAULT_WAIT_TIMEOUT = "180s"
-CORE_INFRA_FILES = ("namespace.yaml", "istio-mesh.yaml", "istio-gateway.yaml")
-CORE_IMAGE_KEYS = ("istio_pilot", "istio_proxyv2")
+CORE_INFRA_FILES = ("namespace.yaml", "istio-mesh.yaml", "istio-gateway.yaml", "waypoint.yaml")
+CORE_IMAGE_KEYS = ("istio_pilot", "istio_proxyv2", "istio_install_cni", "istio_ztunnel")
 OBSERVABILITY_IMAGE_KEYS = ("prometheus", "grafana", "tempo")
 
 _CLUSTER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
@@ -80,6 +81,18 @@ DEFAULT_PREVIEW_IMAGES: dict[str, PreviewImagePin] = {
         mirror="ghcr.io/jvishnefske/mirror/istio/proxyv2:1.31.3",
         digest="sha256:eb74eacea98d3fb1e239ea84016085155478586a554158676b9b67d960151084",
         load_as="docker.io/istio/proxyv2:1.31.3",
+    ),
+    "istio_install_cni": PreviewImagePin(
+        key="istio_install_cni",
+        mirror="ghcr.io/jvishnefske/mirror/istio/install-cni:1.31.3",
+        digest="sha256:e98782038634ef4fadaf78b53dd8fa4134fda3d65838ead5fc1edef245451c0f",
+        load_as="docker.io/istio/install-cni:1.31.3",
+    ),
+    "istio_ztunnel": PreviewImagePin(
+        key="istio_ztunnel",
+        mirror="ghcr.io/jvishnefske/mirror/istio/ztunnel:1.31.3",
+        digest="sha256:2c27371b3139ecbf4f5a017354bd540889482441712e88cd8e654ead5a3eb5b2",
+        load_as="docker.io/istio/ztunnel:1.31.3",
     ),
     "prometheus": PreviewImagePin(
         key="prometheus",
@@ -346,6 +359,25 @@ def _install_istio_and_infra(
         manifests_dir = Path(tmp) / "manifests"
         copy_templates_tree("manifests", manifests_dir)
         operator_file = manifests_dir / "istio-operator.yaml"
+        # Ambient waypoints are Gateway API Gateways: install the pinned CRDs before istiod.
+        gateway_api_file = Path(tmp) / "gateway-api-crds.yaml"
+        gateway_api_file.write_text(yaml.safe_dump_all(gateway_api_crds(), sort_keys=False), encoding="utf-8")
+        _run_checked(
+            [kubectl_bin, "apply", "--server-side", "-f", str(gateway_api_file)],
+            runner=runner,
+            step="apply Gateway API CRDs",
+        )
+        _run_checked(
+            [
+                kubectl_bin,
+                "wait",
+                "--for=condition=Established",
+                "crd/gateways.gateway.networking.k8s.io",
+                "--timeout=60s",
+            ],
+            runner=runner,
+            step="wait for Gateway API CRDs",
+        )
         _run_checked(
             [istioctl_bin, "install", "-y", "--verify", "-f", str(operator_file)],
             runner=runner,

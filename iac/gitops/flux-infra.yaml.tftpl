@@ -56,9 +56,16 @@ spec:
   prune: true
   wait: true
   timeout: 5m
-  # Mesh config CRs (PeerAuthentication, Telemetry, Gateway) and the injected gateway need istiod.
+  # Mesh config CRs (PeerAuthentication, Telemetry, Gateway), the gateway pod and the
+  # waypoint (deployed by istiod from its Gateway API Gateway) need istiod.
   dependsOn:
     - name: mvc-istiod
+  # Ready only once istiod has deployed the waypoint and marked it Programmed.
+  healthCheckExprs:
+    - apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      current: has(status.conditions) && status.conditions.exists(e, e.type == 'Programmed' && e.status == 'True')
+      failed: has(status.conditions) && status.conditions.exists(e, e.type == 'Accepted' && e.status == 'False')
   sourceRef:
     kind: OCIRepository
     name: mvc-infra

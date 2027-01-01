@@ -52,7 +52,7 @@ spec:
     metadata:
       labels:
         app: grafana
-        sidecar.istio.io/inject: "false"
+        istio.io/dataplane-mode: none
     spec:
       containers:
         - name: grafana
@@ -107,6 +107,9 @@ kind: Service
 metadata:
   name: grafana
   namespace: mvc
+  labels:
+    # Out-of-mesh backend: mesh clients reach it directly, not through the waypoint.
+    istio.io/use-waypoint: none
 spec:
   type: NodePort
   selector:
