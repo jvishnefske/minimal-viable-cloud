@@ -202,16 +202,14 @@ jobs:
             rm -f "$tmp/image.tar"
           done < <(python3 -m harness.kind_ci kind-load-entries)
 
-      - name: Install Istio and Flux (ghcr.io/fluxcd/*)
+      # Flux installs Istio from the mvc-infra artifact in the pytest step (same path as MVC).
+      - name: Install Flux (ghcr.io/fluxcd/*)
         if: ${{ steps.fork-guard.outcome == 'skipped' }}
         env:
           GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          istioctl install -y --verify -f manifests/istio-operator.yaml
-          kubectl -n istio-system rollout status deployment/istiod --timeout=180s
-
           flux install \
             --components=source-controller,kustomize-controller \
             --network-policy=false \

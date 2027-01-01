@@ -91,14 +91,21 @@ def test_ingress_gateway_runs_one_local_pod_per_node() -> None:
 
 
 def test_flux_app_depends_on_infra() -> None:
-    def kustomization(name: str) -> dict[str, Any]:
+    def kustomizations(name: str) -> dict[str, dict[str, Any]]:
         text = (IAC_DIR / "gitops" / f"flux-{name}.yaml.tftpl").read_text(encoding="utf-8")
-        return next(d for d in yaml.safe_load_all(text) if d["kind"] == "Kustomization")
+        return {d["metadata"]["name"]: d for d in yaml.safe_load_all(text) if d["kind"] == "Kustomization"}
 
-    infra, app = kustomization("infra"), kustomization("app")
-    assert infra["metadata"]["name"] == "mvc-infra"
-    assert "dependsOn" not in infra["spec"]
-    assert app["metadata"]["name"] == "mvc-app"
+    infra_ks = kustomizations("infra")
+    # Flux installs Istio: CRDs, then istiod, then the platform, all from the one mvc-infra source.
+    assert list(infra_ks) == ["mvc-istio-crds", "mvc-istiod", "mvc-infra"]
+    assert "dependsOn" not in infra_ks["mvc-istio-crds"]["spec"]
+    assert infra_ks["mvc-istiod"]["spec"]["dependsOn"] == [{"name": "mvc-istio-crds"}]
+    assert infra_ks["mvc-infra"]["spec"]["dependsOn"] == [{"name": "mvc-istiod"}]
+    for ks in infra_ks.values():
+        assert ks["spec"]["wait"] is True
+        assert ks["spec"]["sourceRef"] == {"kind": "OCIRepository", "name": "mvc-infra"}
+    assert [ks["spec"]["path"] for ks in infra_ks.values()] == ["./istio-crds", "./istiod", "./platform"]
+    app = kustomizations("app")["mvc-app"]
     assert app["spec"]["dependsOn"] == [{"name": "mvc-infra"}]
 
 

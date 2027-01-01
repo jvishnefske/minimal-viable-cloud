@@ -1,6 +1,9 @@
 # Kubernetes & Istio Manifests (`manifests/`)
 
 Kustomize sources deployed via gitless Flux OCI artifacts in two ordered layers (`mvc-app` depends on `mvc-infra`).
+Flux also installs Istio: the `mvc-infra` artifact carries `istio-crds/` and `istiod/` (rendered from
+`istio-operator.yaml` by `python -m minimal_viable_cloud.infra_artifact manifests OUT_DIR`) next to `platform/`
+(`infra/`), reconciled as `mvc-istio-crds` -> `mvc-istiod` -> `mvc-infra`.
 
 ## Layout
 

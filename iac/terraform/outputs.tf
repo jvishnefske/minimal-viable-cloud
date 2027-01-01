@@ -26,10 +26,6 @@ output "config_sha256" {
   value = local.active_os.config_sha256
 }
 
-output "istio_enabled" {
-  value = var.enable_istio
-}
-
 output "platform_ready_id" {
   value = module.k8s_platform.platform_ready_id
 }
