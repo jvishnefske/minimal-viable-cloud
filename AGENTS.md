@@ -8,7 +8,7 @@ Instructions for coding agents and automation creating a **new** Minimal Viable 
 |---|---|---|---|---|
 | `1` | 1 CP, 0 workers | 1/1 (no HA) | `manifests/overlays/<os>` / `<os>` | Dev, lab, edge, first deploy (`nixos`, `fedora-coreos`, `ubuntu-core`). |
 | `2` | 1 CP + 1 worker (warn) | **NO QUORUM** | `manifests/overlays/<os>` / `<os>` | **Do NOT claim HA.** 2-node etcd requires 2/2; losing either host halts writes. Warn user and recommend `1` or `3`. |
-| `3` | 3 CP, 0 workers | 2/3 (true HA) | `manifests/overlays/fedora-coreos-ha` (`fedora-coreos-ha`) | Production on-prem HA baseline. (`nixos`/`ubuntu-core` currently use single-node Terraform modules; see `docs/topologies.md`). |
+| `3` | 3 CP, 0 workers | 2/3 (true HA) | `manifests/overlays/fedora-coreos-ha` / `fedora-coreos`, `node_count = 3` | Production on-prem HA baseline. (`nixos`/`ubuntu-core` currently use single-node Terraform modules; see `docs/topologies.md`). |
 | `N` (`>=4`) | 3 CP, `N-3` workers | 2/3 (true HA) | `manifests/overlays/fedora-coreos-ha` (for `fedora-coreos`) | Keep etcd at 3 servers; join `N-3` workers as `k3s agent` (worker Terraform module is on `docs/roadmap.md`). |
 
 ## 2. Hard Guardrails (NEVER Violate)

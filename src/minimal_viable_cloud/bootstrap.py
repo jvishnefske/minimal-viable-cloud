@@ -121,7 +121,8 @@ def resolve_topology(servers: int, os_choice: OsChoice) -> tuple[OsVariant, str,
 def build_example_tfvars(config: ClusterConfig) -> dict[str, object]:
     """Generate a placeholder-only `terraform.tfvars.example.json` payload (no secrets)."""
     payload: dict[str, object] = {
-        "os_variant": config.os_variant,
+        # HA is a node count of the one fedora_coreos module, not a separate Terraform variant.
+        "os_variant": config.os,
         "enable_istio": config.enable_istio,
         "proxmox_endpoint": "https://<PVE_HOST>:8006/api2/json",
         "proxmox_username": "root@pam",
@@ -147,6 +148,7 @@ def build_example_tfvars(config: ClusterConfig) -> dict[str, object]:
     }
 
     if config.os_variant == _FEDORA_COREOS_HA:
+        payload["node_count"] = 3
         payload["ha_nodes"] = [
             {"vm_id": 201, "name": f"{config.name}-1", "ip": "<NODE_1_IP>", "mac": "52:54:00:12:34:11"},
             {"vm_id": 202, "name": f"{config.name}-2", "ip": "<NODE_2_IP>", "mac": "52:54:00:12:34:12"},

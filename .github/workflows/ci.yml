@@ -28,7 +28,7 @@ jobs:
       - name: Python lock file is current
         run: nix develop --command uv lock --check
 
-      - name: OpenTofu format & validate
+      - name: OpenTofu format, validate & test
         run: |
           nix develop --command tofu fmt -check -recursive iac/terraform
           nix develop --command bash -euo pipefail <<'EOF'
@@ -37,6 +37,7 @@ jobs:
             cd "$tmp/iac/terraform"
             tofu init -backend=false -input=false
             tofu validate
+            tofu test  # tests/*.tftest.hcl: mocked-provider plans (fedora_coreos node_count 1 and 3)
           EOF
 
       - name: Go vet, test & build

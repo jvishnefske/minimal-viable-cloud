@@ -22,15 +22,12 @@ import pytest
 import requests
 
 from harness.config import (
-    BUNDLE_SSH_DIR,
     BUNDLE_TF_PLUGINS_DIR,
-    CEPH_STORAGE_ID,
     GUEST_FEDORA_HA,
     IAC_TF_DIR,
     OUTPUT_DIR,
     PVE_BRIDGE_IP,
     PVE_HA_LB_PORT,
-    PVE_HOSTNAME,
 )
 from harness.proxmox import ProxmoxHarness
 from harness.rolling import (
@@ -43,7 +40,7 @@ from harness.rolling import (
     wait_for_etcd_quorum_and_stability,
 )
 from harness.waiting import wait_for_process_condition, wait_for_stream_condition
-from tests.iac_helpers import _run, deploy_gitops, rewrite_kubeconfig_server
+from tests.iac_helpers import _run, build_tf_vars, deploy_gitops, rewrite_kubeconfig_server
 
 log = logging.getLogger(__name__)
 
@@ -114,36 +111,19 @@ def test_rolling_host_poweroff_procedure(
     tf_vars = tmp_path / "vars.tfvars.json"
     tf_data_dir = tmp_path / ".terraform"
 
-    tf_vars.write_text(
-        json.dumps(
-            {
-                "os_variant": "fedora-coreos-ha",
-                "enable_istio": True,
-                "proxmox_endpoint": proxmox_harness.api_base,
-                "proxmox_password_file": str(proxmox_harness.password_file),
-                "proxmox_node": PVE_HOSTNAME,
-                "proxmox_ssh_host": "127.0.0.1",
-                "proxmox_ssh_port": proxmox_harness.ssh_port,
-                "ceph_storage_id": CEPH_STORAGE_ID,
-                "template_vm_id": int(GUEST_FEDORA_HA["template_vmid"]),
-                "vm_id": int(host3["vm_id"]),
-                "vm_name": str(host3["name"]),
-                "vm_ip": str(host3["ip"]),
-                "vm_mac": str(host3["mac"]),
-                "vm_memory_mb": int(GUEST_FEDORA_HA["ram_mb"]),
-                "vm_cpus": int(GUEST_FEDORA_HA["cpus"]),
-                "ha_nodes": nodes_cfg,
-                "ssh_private_key_path": str(BUNDLE_SSH_DIR / "id_ed25519"),
-                "ssh_public_key_path": str(BUNDLE_SSH_DIR / "id_ed25519.pub"),
-                "airgap_http_base": proxmox_harness.airgap_http_base,
-                "oci_images": proxmox_harness.bundle_manifest["oci_images"],
-                "snap_install_order": proxmox_harness.bundle_manifest["snap_install_order"],
-                "work_dir": str(tmp_path),
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
+    # Same payload builder as the single-node tests; GUEST_FEDORA_HA["nodes"] makes it node_count = 3.
+    vars_payload = build_tf_vars(
+        api_base=proxmox_harness.api_base,
+        password_file=proxmox_harness.password_file,
+        pve_ssh_port=proxmox_harness.ssh_port,
+        airgap_http_base=proxmox_harness.airgap_http_base,
+        airgap_ca_pem=proxmox_harness.airgap_ca_pem,
+        oci_images=proxmox_harness.bundle_manifest["oci_images"],
+        snap_install_order=proxmox_harness.bundle_manifest["snap_install_order"],
+        guest_cfg=GUEST_FEDORA_HA,
+        work_dir=tmp_path,
     )
+    tf_vars.write_text(json.dumps(vars_payload, indent=2), encoding="utf-8")
 
     tf_env = os.environ.copy()
     tf_env["TF_DATA_DIR"] = str(tf_data_dir)

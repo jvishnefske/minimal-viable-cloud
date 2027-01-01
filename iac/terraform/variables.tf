@@ -1,9 +1,23 @@
 variable "os_variant" {
   type        = string
-  description = "Immutable OS implementation to provision: 'fedora-coreos', 'fedora-coreos-ha', 'ubuntu-core', or 'nixos'."
+  description = "Immutable OS implementation to provision: 'fedora-coreos', 'ubuntu-core', or 'nixos'."
   validation {
-    condition     = contains(["fedora-coreos", "fedora-coreos-ha", "ubuntu-core", "nixos"], var.os_variant)
-    error_message = "os_variant must be one of: fedora-coreos, fedora-coreos-ha, ubuntu-core, nixos."
+    condition     = contains(["fedora-coreos", "ubuntu-core", "nixos"], var.os_variant)
+    error_message = "os_variant must be one of: fedora-coreos, ubuntu-core, nixos."
+  }
+}
+
+variable "node_count" {
+  type        = number
+  default     = 1
+  description = "k3s servers: 1 (vm_* variables), or 3 embedded-etcd HA servers from ha_nodes (fedora-coreos only)."
+  validation {
+    condition     = contains([1, 3], var.node_count)
+    error_message = "node_count must be 1 or 3 (2 servers have no etcd quorum)."
+  }
+  validation {
+    condition     = var.node_count == 1 || (var.os_variant == "fedora-coreos" && length(var.ha_nodes) == var.node_count)
+    error_message = "node_count = 3 needs os_variant = \"fedora-coreos\" and exactly 3 ha_nodes entries."
   }
 }
 
@@ -155,7 +169,7 @@ variable "ha_nodes" {
     mac   = string
   }))
   default     = []
-  description = "3-node HA node specifications used when os_variant = 'fedora-coreos-ha'."
+  description = "3-node HA node specifications used when node_count = 3."
 }
 
 variable "cluster_token" {

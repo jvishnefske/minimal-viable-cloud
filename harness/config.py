@@ -218,6 +218,7 @@ GUEST_NIXOS = {
 
 GUEST_FEDORA_HA = {
     "distro": "fedora-coreos-ha",
+    "os_variant": "fedora-coreos",  # HA = node_count 3 of the one fedora_coreos module
     "template_vmid": 901,
     "user": "core",
     "ram_mb": 3584,

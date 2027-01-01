@@ -110,7 +110,7 @@ def init_cmd(
         raise typer.Exit(code=1) from exc
 
     typer.echo(f"Initialized cluster '{config.name}' in {directory}")
-    typer.echo(f"  os:            {config.os} (terraform variant: {config.os_variant})")
+    typer.echo(f"  os:            {config.os} (variant: {config.os_variant})")
     typer.echo(
         f"  topology:      {config.servers} server(s) "
         f"({config.control_plane_count} control-plane, {config.worker_count} worker)"

@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from harness.config import GUEST_FEDORA
+from harness.config import GUEST_FEDORA, GUEST_FEDORA_HA
 from harness.observability import extract_trace_details, trace_matches_istio_and_rpc, wait_for_otel_trace
 from harness.proxmox import ProxmoxHarness, _write_secret_file
 from services.build_oci import (
@@ -159,6 +159,30 @@ def test_build_tf_vars(tmp_path: Path) -> None:
     assert payload["vm_id"] == 201
     assert payload["airgap_ca_pem"].startswith("-----BEGIN CERTIFICATE-----")
     assert payload["airgap_dns_server"] == "10.20.0.1"
+    assert "node_count" not in payload
+
+
+@pytest.mark.unit
+def test_build_tf_vars_ha_is_node_count_of_fedora_coreos(tmp_path: Path) -> None:
+    payload = build_tf_vars(
+        api_base="https://127.0.0.1:8006/api2/json",
+        password_file=tmp_path / "pw.txt",
+        pve_ssh_port=2222,
+        airgap_http_base="https://10.20.0.1:8090/airgap",
+        airgap_ca_pem="-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        oci_images=["a.tar"],
+        snap_install_order=[],
+        guest_cfg=GUEST_FEDORA_HA,
+        work_dir=tmp_path,
+    )
+    nodes = GUEST_FEDORA_HA["nodes"]
+    assert payload["os_variant"] == "fedora-coreos"
+    assert payload["node_count"] == 3
+    assert payload["ha_nodes"] == nodes
+    # The single-node vm_* variables stand in for the last (surviving) node.
+    assert (payload["vm_id"], payload["vm_ip"]) == (nodes[-1]["vm_id"], nodes[-1]["ip"])
+    assert payload["vm_memory_mb"] == GUEST_FEDORA_HA["ram_mb"]
+    assert payload["airgap_ca_pem"].startswith("-----BEGIN CERTIFICATE-----")
 
 
 @pytest.mark.unit
