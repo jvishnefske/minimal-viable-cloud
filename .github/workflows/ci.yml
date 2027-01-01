@@ -20,6 +20,11 @@ jobs:
 
       - uses: DeterminateSystems/nix-installer-action@da36cb69b1c3247ad7a1f931ebfd954a1105ef14 # v14
 
+      # Upstream release manifests pinned by sha256 in ci/manifests.lock (not committed); the
+      # manifest checks and unit tests below render them.
+      - name: Fetch pinned upstream manifests
+        run: nix develop --command python -m harness.upstream_manifests fetch
+
       - name: Ruff lint & format check
         run: |
           nix develop --command ruff check .

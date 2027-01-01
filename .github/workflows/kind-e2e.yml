@@ -223,6 +223,11 @@ jobs:
             --docker-password="$GHCR_TOKEN" \
             --dry-run=client -o yaml | kubectl apply -f -
 
+      # The CNPG operator artifact renders the release manifest pinned in ci/manifests.lock.
+      - name: Fetch pinned upstream manifests
+        if: ${{ steps.fork-guard.outcome == 'skipped' }}
+        run: .venv/bin/python -m harness.upstream_manifests fetch
+
       - name: Run kind E2E pytest suite
         if: ${{ steps.fork-guard.outcome == 'skipped' }}
         env:

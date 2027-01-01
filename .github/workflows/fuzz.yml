@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [sloc, trace, network_plan, airgap_path, etcd_probe]
+        target: [sloc, trace, network_plan, airgap_path, etcd_probe, manifest_lock]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

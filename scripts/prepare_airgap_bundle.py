@@ -37,8 +37,11 @@ REGISTRY_BIN_REL = "bin/registry"
 MICROK8S_SNAP = "microk8s"
 SNAP_API = "https://api.snapcraft.io/v2"
 
-BUNDLE_SUBDIRS = ("vm-images", "k3s", "snaps", "oci-images", "manifests", "ssh", "bin")
-CHECKSUM_DIRS = ("k3s", "bin", "manifests", "oci-images")
+# upstream-manifests/ holds release manifests pinned in ci/manifests.lock for offline checkouts. It is
+# kept apart from manifests/, whose every *.yaml the USB installer stages for k3s auto-deploy.
+UPSTREAM_MANIFESTS_SUBDIR = "upstream-manifests"
+BUNDLE_SUBDIRS = ("vm-images", "k3s", "snaps", "oci-images", "manifests", UPSTREAM_MANIFESTS_SUBDIR, "ssh", "bin")
+CHECKSUM_DIRS = ("k3s", "bin", "manifests", UPSTREAM_MANIFESTS_SUBDIR, "oci-images")
 CHECKSUM_EXCLUDES = frozenset({"version.txt"})
 VM_IMAGE_SUFFIXES = (".qcow2", ".raw.zst")
 MICROK8S_REQUIRED_IMAGES = ("pause", "coredns", "calico")
@@ -60,6 +63,13 @@ def _harness() -> tuple[Any, Any]:
     from harness import config, images
 
     return config, images
+
+
+def _upstream_manifests() -> Any:
+    _harness()
+    from harness import upstream_manifests
+
+    return upstream_manifests
 
 
 def _sha256_file(path: Path) -> str:
@@ -312,6 +322,18 @@ def prepare_flux_and_istio_manifests(manifests_dir: Path) -> list[str]:
     return images
 
 
+def prepare_upstream_manifests(out_dir: Path, *, lock: Path | None = None, opener: Any = None) -> list[Path]:
+    """Download the release manifests pinned in ci/manifests.lock into `out_dir`, sha256-verified.
+
+    An offline checkout restores them with
+    `python -m harness.upstream_manifests fetch --from airgap-bundle/upstream-manifests`.
+    """
+    um = _upstream_manifests()
+    kwargs = {} if opener is None else {"opener": opener}
+    pins = um.load_manifest_lock(lock or um.LOCK_FILE).values()
+    return [um.fetch_to(pin, out_dir / pin.asset, **kwargs) for pin in pins]
+
+
 def _extract_tar_member(tar_path: Path, suffix: str) -> bytes | None:
     try:
         with tarfile.open(tar_path) as tf:
@@ -430,6 +452,7 @@ def _prepare_bundle(bundle_dir: Path, *, skip_pve: bool, rebuild_nixos: bool) ->
         download_snap_with_assertions(base_snap, "latest/stable", snaps_dir)
 
     infra_images = prepare_flux_and_istio_manifests(bundle_dir / "manifests")
+    prepare_upstream_manifests(bundle_dir / UPSTREAM_MANIFESTS_SUBDIR)
     all_remote_images = sorted(set(cfg.APP_OCI_IMAGES) | set(infra_images) | set(mk8s_images))
     for ref in all_remote_images:
         skopeo_pull_tar(ref, oci_dir)
