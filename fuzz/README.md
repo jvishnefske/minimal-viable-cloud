@@ -9,6 +9,7 @@ hand-edited text. Each target checks an invariant, not just "does not crash".
 | `fuzz_trace.py` | `harness/observability.extract_trace_details` | Any JSON document yields a well-formed summary; proxy services are a subset of services |
 | `fuzz_network_plan.py` | `harness/config.parse_network_plan` | Only `ValueError` on bad input; an accepted plan keeps every guest inside the subnet and renders exactly the expected dnsmasq lines |
 | `fuzz_etcd_probe.py` | `harness/rolling.parse_etcd_probe_output` | Only `ValueError` on bad input; fields are always the right types |
+| `fuzz_manifest_lock.py` | `harness/upstream_manifests.loads_manifest_lock` | Only `ValueError` on bad input; an accepted lock only builds `https://github.com/<repo>/releases/download/<tag>/<asset>` URLs, lowercase sha256 pins and destinations under `manifests/` |
 | `fuzz_airgap_path.py` | `harness/airgap_http_server.resolve_artifact` | A request path only ever resolves to a regular file inside the artifact root (`..`, encodings, symlinks) |
 
 Seed inputs live in `corpus/<target>/`. For `fuzz_sloc.py` and `fuzz_trace.py` the first byte of

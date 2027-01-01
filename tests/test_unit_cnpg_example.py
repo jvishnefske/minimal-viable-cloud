@@ -15,6 +15,8 @@ from harness.config import MANIFESTS_DIR
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.skipif(shutil.which("kubectl") is None, reason="kubectl required for kustomize"),
+    # operator/ renders the CNPG release manifest pinned in ci/manifests.lock.
+    pytest.mark.usefixtures("pinned_upstream_manifests"),
 ]
 
 EXAMPLE = "examples/cnpg-postgres"
@@ -48,7 +50,7 @@ def _unknown_fields(value: Any, schema: dict[str, Any], path: str = "spec") -> l
     return bad
 
 
-def test_operator_is_vendored_with_crds_and_digest_pinned_image() -> None:
+def test_operator_renders_pinned_release_with_crds_and_digest_pinned_image() -> None:
     docs = _render(f"{EXAMPLE}/operator")
     crds = {d["spec"]["names"]["kind"] for d in _kind(docs, "CustomResourceDefinition")}
     assert {"Cluster", "Backup", "ScheduledBackup", "Pooler"} <= crds

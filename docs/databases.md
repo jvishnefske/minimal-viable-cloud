@@ -22,18 +22,24 @@ MVC ships one worked database example: an HA PostgreSQL cluster run by the
 
 | Path | Purpose |
 |---|---|
-| `operator/` | Upstream release manifest `cnpg-1.31.0.yaml`, vendored unmodified (CRDs, RBAC, webhooks, `cnpg-controller-manager`), controller image pinned by digest |
+| `operator/` | Kustomization over the unmodified upstream release manifest `cnpg-1.31.0.yaml` (CRDs, RBAC, webhooks, `cnpg-controller-manager`), controller image pinned by digest. The manifest is not committed: `ci/manifests.lock` pins it by sha256 and `python -m harness.upstream_manifests fetch` downloads and verifies it |
 | `cluster/` | `example-db` namespace, 3-instance `Cluster` (`example-pg`), and a `psql` smoke Job reading the generated Secret |
 | `backup/` | Kustomize overlay on `cluster/` adding S3 `barmanObjectStore` WAL archiving (30-day retention) and a daily `ScheduledBackup` |
 | `restore/` | Standalone DR / Point-in-Time Recovery (PITR) bundle bootstrapping `example-pg-restored` from S3 + a `psql` verification Job |
 
 ## Deploy
 
+The fetch refuses a download whose sha256 differs from the lock and leaves nothing behind. Offline,
+restore it from the airgap bundle instead (`scripts/prepare_airgap_bundle.py` stores it in
+`airgap-bundle/upstream-manifests/`): `python -m harness.upstream_manifests fetch --offline`
+(set `MVC_BUNDLE_DIR` when the bundle is not at `airgap-bundle/`).
+
 CRDs are larger than the 256 KiB client-side-apply annotation limit, so the operator needs
 **server-side apply** (Flux does this by default). The `Cluster` CRD must exist before the cluster
 manifests, so apply (or Flux-order) them in two steps:
 
 ```bash
+python -m harness.upstream_manifests fetch   # pinned CNPG release manifest, sha256-verified
 kubectl apply --server-side -k manifests/examples/cnpg-postgres/operator
 kubectl -n cnpg-system rollout status deploy/cnpg-controller-manager
 kubectl apply -k manifests/examples/cnpg-postgres/cluster
@@ -75,9 +81,13 @@ bare `cluster/` example as non-durable until `backup/` is configured.
 
 ```bash
 v=1.31.1
-curl -fsSL -o manifests/examples/cnpg-postgres/operator/cnpg-$v.yaml \
+curl -fsSL -o /tmp/cnpg-$v.yaml \
   https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v$v/cnpg-$v.yaml
+sha256sum /tmp/cnpg-$v.yaml
 ```
 
-Then update `operator/kustomization.yaml` (file name, `newTag`, and `digest`) and the
-`tests/test_unit_cnpg_example.py` version assertion.
+Then set `tag`, `asset` and `sha256` of `[manifests.cnpg_operator]` in `ci/manifests.lock`, update
+`operator/kustomization.yaml` (resource file name, `newTag`, and `digest`) and the
+`tests/test_unit_cnpg_example.py` version assertion, and run `python -m harness.upstream_manifests
+fetch`. `tests/test_unit_upstream_manifests.py` checks that the lock, the kustomization and the
+controller tag agree.
