@@ -167,7 +167,10 @@ def test_kind_flux_signed_operator_then_database(tmp_path: Path) -> None:
         for name, digest in signed.items():
             source = _get_json(["-n", "flux-system", "get", "ocirepository", name])
             assert source_verification_state(source) == "verified", source.get("status")
-            assert str(source["status"]["artifact"]["digest"]) == digest, source["status"]["artifact"]
+            # artifact.digest hashes the extracted tarball; the OCI manifest digest is in the revision.
+            assert str(source["status"]["artifact"]["revision"]).endswith(f"@{digest}"), source["status"]["artifact"]
+            applied = _get_json(["-n", "flux-system", "get", "kustomization", name])["status"]
+            assert str(applied.get("lastAppliedRevision", "")).endswith(f"@{digest}"), applied
 
         db_ks = _get_json(["-n", "flux-system", "get", "kustomization", "example-db"])
         assert db_ks["spec"]["dependsOn"] == [{"name": "cnpg-operator"}]
