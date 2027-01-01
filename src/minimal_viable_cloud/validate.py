@@ -23,6 +23,7 @@ CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 _WORKLOAD_KINDS = frozenset({"Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"})
 _SYSTEM_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease", "flux-system", "istio-system"})
 _UNNAMED = "<unnamed>"
+AMBIENT_LABEL = "istio.io/dataplane-mode"
 
 
 class ValidationCheck(BaseModel):
@@ -141,8 +142,13 @@ def check_istio_ports(docs: list[dict[str, Any]]) -> ValidationCheck:
     return ValidationCheck(name="istio-ports", status="OK", detail="All HTTP Service ports follow Istio conventions")
 
 
-def check_namespace_injection(docs: list[dict[str, Any]]) -> ValidationCheck:
-    """Verify declared application Namespaces enable Istio sidecar injection."""
+def namespace_in_mesh(labels: dict[str, Any]) -> bool:
+    """A Namespace joins the mesh via ambient mode (MVC default) or legacy sidecar injection."""
+    return labels.get(AMBIENT_LABEL) == "ambient" or labels.get("istio-injection") == "enabled"
+
+
+def check_namespace_mesh(docs: list[dict[str, Any]]) -> ValidationCheck:
+    """Verify declared application Namespaces join the Istio mesh (ambient, or legacy sidecars)."""
     missing: list[str] = []
     for doc in docs:
         if doc.get("kind") != "Namespace":
@@ -151,19 +157,18 @@ def check_namespace_injection(docs: list[dict[str, Any]]) -> ValidationCheck:
         name = str(meta.get("name") or _UNNAMED)
         if name in _SYSTEM_NAMESPACES:
             continue
-        labels = meta.get("labels") or {}
-        if labels.get("istio-injection") != "enabled":
+        if not namespace_in_mesh(meta.get("labels") or {}):
             missing.append(name)
     if missing:
         return ValidationCheck(
-            name="istio-injection",
+            name="istio-mesh",
             status="FAIL",
-            detail=f"Namespace(s) missing label `istio-injection: enabled`: {', '.join(missing)}",
+            detail=f"Namespace(s) missing label `{AMBIENT_LABEL}: ambient`: {', '.join(missing)}",
         )
     return ValidationCheck(
-        name="istio-injection",
+        name="istio-mesh",
         status="OK",
-        detail="All declared application namespaces enable Istio sidecar injection",
+        detail="All declared application namespaces join the Istio mesh",
     )
 
 
@@ -251,7 +256,7 @@ def validate_manifests(
         check_gitless(docs),
         check_pinned_images(docs),
         check_istio_ports(docs),
-        check_namespace_injection(docs),
+        check_namespace_mesh(docs),
         run_istioctl_analyze(
             rendered,
             runner=exec_runner,

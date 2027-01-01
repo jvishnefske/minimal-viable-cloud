@@ -20,7 +20,7 @@ flowchart TD
   client["Clients / Operators"] --> node1["Server 1 (k3s or MicroK8s)"]
   subgraph node1_box["Single Server"]
     node1 --> istiod["istiod + Flux controllers"]
-    node1 --> apps["App pods + Envoy sidecars"]
+    node1 --> apps["App pods (ambient: ztunnel + waypoint, no sidecars)"]
     node1 --> obs["Tempo + Prometheus + Grafana"]
   end
   reg["OCI Registry (on-host or LAN)"] -. "Flux OCIRepository pull" .-> istiod
@@ -116,7 +116,7 @@ flowchart TD
 |---|---|---|---|
 | **1 server** | 4 vCPU, 4.5 GiB RAM (`4608 MiB`), 20 GB disk | 4–8 vCPU, 16 GiB RAM, 100 GB SSD/NVMe | Runs k3s + Istio + Flux + Prometheus/Tempo/Grafana + your apps |
 | **3 servers (HA)** | 2 vCPU, 3.5 GiB RAM (`3584 MiB`), 20 GB disk | 4–8 vCPU, 16–32 GiB RAM, 100+ GB SSD/NVMe | Fast disk IOPS matters for embedded etcd (`fsync` latency < 10 ms) |
-| **N servers (workers)** | *(planned)* | Control plane: 4 vCPU / 8–16 GiB; Workers: size to app workloads + ~100 MiB RAM per Envoy sidecar | Istio proxy defaults in [istio-operator.yaml](../manifests/istio-operator.yaml): `10m`/`64Mi` request, `500m`/`256Mi` limit |
+| **N servers (workers)** | *(planned)* | Control plane: 4 vCPU / 8–16 GiB; Workers: size to app workloads (no per-pod sidecar; one ztunnel per node, one waypoint per namespace) | Istio proxy defaults in [istio-operator.yaml](../manifests/istio-operator.yaml): `10m`/`64Mi` request, `500m`/`256Mi` limit |
 
 Also plan for the **airgap / OCI infrastructure** if running disconnected: ~11 GB for `airgap-bundle/` plus registry storage for your service images and OCI manifest artifacts.
 
@@ -132,7 +132,7 @@ The local harness address plan lives in [harness/network.toml](../harness/networ
 | `2379–2380/TCP` | Control plane ↔ Control plane | Embedded etcd client & peer Raft traffic (3+ servers) |
 | `10250/TCP` | Control plane ↔ All nodes | Kubelet API (logs, exec, metrics) |
 | `8472/UDP` | All nodes ↔ All nodes | k3s Flannel VXLAN pod overlay network |
-| `15012/TCP`, `15017/TCP` | All nodes → `istiod` | Istio xDS config & sidecar injector webhook |
+| `15012/TCP`, `15017/TCP` | All nodes → `istiod` | Istio xDS config (ztunnel, waypoint, gateway) & gateway injector webhook |
 | `30080/TCP`, `30021/TCP` | External LB → Nodes | `mvc-ingressgateway` NodePort HTTP/2 & `/healthz/ready` (`fedora-coreos-ha`) |
 | `30300/TCP`, `30320/TCP` | Operators → Nodes (internal) | Grafana & Tempo NodePorts (observability) |
 | `5000/TCP` (or `443/TCP`) | All nodes → OCI registry | Flux `OCIRepository` pulls & container image pulls |

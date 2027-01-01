@@ -3,4 +3,8 @@ kind: Namespace
 metadata:
   name: mvc
   labels:
-    istio-injection: enabled
+    # Istio ambient: ztunnel carries every pod's traffic over mTLS (HBONE); no sidecars.
+    istio.io/dataplane-mode: ambient
+    # L7 (VirtualService routing/retries, request metrics, per-hop spans) runs in the
+    # namespace waypoint (waypoint.yaml) for traffic addressed to Services here.
+    istio.io/use-waypoint: waypoint

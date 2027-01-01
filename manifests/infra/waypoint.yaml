@@ -1,0 +1,18 @@
+# Namespace waypoint: the L7 proxy of the ambient mesh. istiod deploys it (Deployment +
+# Service `waypoint`, image proxyv2) from this Gateway; no injection webhook is involved.
+# Service traffic in `mvc` (namespace label istio.io/use-waypoint) passes through it, so
+# VirtualService retries, DestinationRule outlier detection, `istio_requests_total`
+# (reporter="waypoint") and one Envoy span per hop come from here.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: waypoint
+  namespace: mvc
+  labels:
+    istio.io/waypoint-for: service
+spec:
+  gatewayClassName: istio-waypoint
+  listeners:
+    - name: mesh
+      port: 15008
+      protocol: HBONE

@@ -43,7 +43,7 @@ spec:
     metadata:
       labels:
         app: tempo
-        sidecar.istio.io/inject: "false"
+        istio.io/dataplane-mode: none
     spec:
       containers:
         - name: tempo
@@ -81,6 +81,9 @@ kind: Service
 metadata:
   name: tempo
   namespace: mvc
+  labels:
+    # Out-of-mesh backend: mesh clients reach it directly, not through the waypoint.
+    istio.io/use-waypoint: none
 spec:
   type: NodePort
   selector:

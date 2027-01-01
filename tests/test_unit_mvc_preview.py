@@ -132,7 +132,9 @@ def test_ensure_preview_tools_downloads_and_extracts_kubectl(tmp_path: Path, mon
     assert Path(tools["kubectl"]).is_file()
 
 
-def test_run_preview_happy_path_and_cleanup(tmp_path: Path) -> None:
+def test_run_preview_happy_path_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_crd = {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition", "metadata": {"name": "x"}}
+    monkeypatch.setattr("minimal_viable_cloud.preview.gateway_api_crds", lambda: [fake_crd])
     tools_dir = tmp_path / "tools"
     tools_dir.mkdir()
     for name in ("kind", "istioctl", "kubectl"):
@@ -142,7 +144,7 @@ def test_run_preview_happy_path_and_cleanup(tmp_path: Path) -> None:
 
     manifest = tmp_path / "app.yaml"
     manifest.write_text(
-        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: demo\n  labels:\n    istio-injection: enabled\n",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: demo\n  labels:\n    istio.io/dataplane-mode: ambient\n",
         encoding="utf-8",
     )
 
@@ -210,6 +212,9 @@ def test_run_preview_happy_path_and_cleanup(tmp_path: Path) -> None:
     assert status.ingress.address == "172.18.0.2"
     assert any("delete" in c and "cluster" in c for c in cmds)
     assert any("-k" in c for c in cmds)
+    # Gateway API CRDs (for the ambient waypoint) are applied before istioctl installs Istio.
+    crd_apply = next(i for i, c in enumerate(cmds) if "--server-side" in c)
+    assert crd_apply < next(i for i, c in enumerate(cmds) if "install" in c and c[0].endswith("istioctl"))
 
     missing_status = run_preview(tmp_path / "does-not-exist.yaml", tools_dir=tools_dir, runner=fake_runner)
     assert missing_status.ok is False

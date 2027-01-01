@@ -15,6 +15,12 @@ from harness.config import IAC_DIR, MANIFESTS_DIR, REPO_ROOT
 IMAGES_LOCK_FILE = REPO_ROOT / "ci" / "images.lock"
 GHCR_PREFIX = "ghcr.io/"
 MESH_APPS = ("time-server", "time-interval-server", "time-interval-client")
+# Ambient mesh: app pods carry no proxy; the xDS clients are the namespace waypoint (Envoy)
+# and the per-node ztunnel in istio-system.
+WAYPOINT = "waypoint"
+MESH_PROXIES = (WAYPOINT,)
+ISTIO_PROXY = "istio-proxy"
+AMBIENT_REDIRECTION_ANNOTATION = "ambient.istio.io/redirection"
 CORE_XDS_SHORT_TYPES = {
     "type.googleapis.com/envoy.config.cluster.v3.Cluster": "CDS",
     "type.googleapis.com/envoy.config.listener.v3.Listener": "LDS",
@@ -129,8 +135,12 @@ def extract_mesh_config_yaml(operator_path: Path | None = None) -> str:
     return yaml.safe_dump(mesh_cfg, sort_keys=False)
 
 
-def assert_mesh_pods_injected_2_of_2(pods: list[dict[str, Any]], apps: tuple[str, ...] = MESH_APPS) -> None:
-    """Assert every active mesh workload pod has 2 ready containers (app + istio-proxy)."""
+def assert_mesh_pods_ambient(pods: list[dict[str, Any]], apps: tuple[str, ...] = MESH_APPS) -> None:
+    """Assert every active pod of each app is in the ambient mesh: redirected by istio-cni, no sidecar, all ready.
+
+    istio-cni sets ``ambient.istio.io/redirection: enabled`` once it has plumbed the pod's traffic
+    into ztunnel; without it STRICT mTLS would reject the pod's connections.
+    """
     for app in apps:
         matching = [
             pod
@@ -139,20 +149,17 @@ def assert_mesh_pods_injected_2_of_2(pods: list[dict[str, Any]], apps: tuple[str
             and pod.get("metadata", {}).get("deletionTimestamp") is None
         ]
         assert matching, f"No active pod found with label app={app} in namespace mvc"
-        pod = matching[0]
-        app_statuses = pod.get("status", {}).get("containerStatuses", [])
-        init_statuses = pod.get("status", {}).get("initContainerStatuses", [])
-        # Istio 1.31 runs istio-proxy as either a regular container or a native sidecar initContainer.
-        sidecar_inits = [s for s in init_statuses if s.get("name") == "istio-proxy"]
-        running_containers = app_statuses + sidecar_inits
-        assert len(running_containers) == 2, (
-            f"Expected 2 containers (app + istio-proxy) on {app}, got {len(running_containers)}: {running_containers}"
-        )
-        names = {s.get("name") for s in running_containers}
-        assert "istio-proxy" in names, f"Missing istio-proxy on {app}: {running_containers}"
-        assert all(s.get("ready") is True for s in running_containers), (
-            f"Not all containers ready (2/2) on {app}: {running_containers}"
-        )
+        for pod in matching:
+            name = pod.get("metadata", {}).get("name", app)
+            annotations = pod.get("metadata", {}).get("annotations") or {}
+            assert annotations.get(AMBIENT_REDIRECTION_ANNOTATION) == "enabled", (
+                f"{name} is not captured by ztunnel ({AMBIENT_REDIRECTION_ANNOTATION}={annotations.get(AMBIENT_REDIRECTION_ANNOTATION)!r})"
+            )
+            status = pod.get("status", {})
+            statuses = [*status.get("containerStatuses", []), *status.get("initContainerStatuses", [])]
+            assert ISTIO_PROXY not in {s.get("name") for s in statuses}, f"{name} still has an istio-proxy sidecar"
+            running = status.get("containerStatuses", [])
+            assert running and all(s.get("ready") is True for s in running), f"{name} containers not ready: {running}"
 
 
 def _decode_json_stream(raw: str) -> list[dict[str, Any]]:
@@ -204,7 +211,7 @@ def assert_istio_version_synced(
     raw_json: str,
     *,
     namespace: str = "mvc",
-    expected_apps: tuple[str, ...] = MESH_APPS,
+    expected_apps: tuple[str, ...] = MESH_PROXIES,
 ) -> str:
     """Assert control plane and expected data-plane proxies match the istioctl client version."""
     payload = json.loads(raw_json)
@@ -236,7 +243,7 @@ def assert_proxies_synced(
     raw_json: str,
     *,
     namespace: str = "mvc",
-    expected_apps: tuple[str, ...] = MESH_APPS,
+    expected_apps: tuple[str, ...] = MESH_PROXIES,
 ) -> dict[str, dict[str, str]]:
     """Assert every expected app in `namespace` is connected to istiod with all xDS configs SYNCED."""
     proxies = parse_proxy_status_json(raw_json)
