@@ -10,6 +10,41 @@ spec:
   ref:
     tag: ${oci_tag}
 ---
+# Flux installs Istio from the same artifact (rendered by minimal_viable_cloud.infra_artifact):
+# CRDs first, then istiod once they are established, then the platform layer.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: mvc-istio-crds
+  namespace: flux-system
+spec:
+  interval: 15s
+  path: ./istio-crds
+  prune: true
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: OCIRepository
+    name: mvc-infra
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: mvc-istiod
+  namespace: flux-system
+spec:
+  interval: 15s
+  path: ./istiod
+  prune: true
+  # wait: health-checks every applied object, so Ready means Deployment/istiod is Available.
+  wait: true
+  timeout: 5m
+  dependsOn:
+    - name: mvc-istio-crds
+  sourceRef:
+    kind: OCIRepository
+    name: mvc-infra
+---
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
 metadata:
@@ -17,10 +52,13 @@ metadata:
   namespace: flux-system
 spec:
   interval: 15s
-  path: ./
+  path: ./platform
   prune: true
   wait: true
   timeout: 5m
+  # Mesh config CRs (PeerAuthentication, Telemetry, Gateway) and the injected gateway need istiod.
+  dependsOn:
+    - name: mvc-istiod
   sourceRef:
     kind: OCIRepository
     name: mvc-infra

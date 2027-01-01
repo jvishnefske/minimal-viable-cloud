@@ -27,5 +27,4 @@ variable "ssh_private_key_path" { type = string }
 variable "ssh_public_key" { type = string }
 variable "airgap_http_base" { type = string }
 variable "airgap_ca_pem" { type = string }
-variable "enable_istio" { type = bool }
 variable "oci_images" { type = list(string) }

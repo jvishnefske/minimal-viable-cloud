@@ -31,6 +31,7 @@ from harness.observability import (
 )
 from harness.proxmox import ProxmoxHarness, _terminate_proc
 from harness.waiting import drain_stream_async, wait_for_log
+from minimal_viable_cloud.infra_artifact import INFRA_KUSTOMIZATIONS, render_infra_artifact
 
 log = logging.getLogger(__name__)
 
@@ -98,7 +99,6 @@ def build_tf_vars(
         guest_cfg = {**guest_cfg, "vmid": last["vm_id"], "name": last["name"], "ip": last["ip"], "mac": last["mac"]}
     payload = {
         "os_variant": str(guest_cfg.get("os_variant", guest_cfg["distro"])),
-        "enable_istio": True,
         "proxmox_endpoint": api_base,
         "proxmox_password_file": str(password_file),
         "proxmox_node": PVE_HOSTNAME,
@@ -158,17 +158,22 @@ def deploy_gitops(
 ) -> None:
     """Publish the two gitless OCI artifacts and reconcile them in order.
 
-    - ``mvc-infra``: ``manifests/infra`` (namespace, Istio logging/metrics/tracing, Tempo, Prometheus, Grafana)
+    - ``mvc-infra``: Istio CRDs, istiod, then ``manifests/infra`` (namespace, Istio logging/metrics/tracing,
+      Tempo, Prometheus, Grafana) as three Kustomizations chained by dependsOn (Flux installs Istio)
     - ``mvc-app``: ``manifests/overlays/<app_overlay>`` (test service); its Kustomization dependsOn mvc-infra
     """
     local_reg_port, reg_fwd = pve.start_port_forward(PVE_BRIDGE_IP, PVE_OCI_REGISTRY_PORT)
     try:
-        for name, src in (("infra", MANIFESTS_DIR / "infra"), ("app", MANIFESTS_DIR / "overlays" / app_overlay)):
+        for name in ("infra", "app"):
             out_dir = work_dir / f"gitless-{name}"
             out_dir.mkdir(parents=True, exist_ok=True)
-            (out_dir / "all.yaml").write_text(
-                _run(["kubectl", "kustomize", str(src)], env=k8s_env, timeout=60), encoding="utf-8"
-            )
+            if name == "infra":
+                render_infra_artifact(MANIFESTS_DIR, out_dir, env=k8s_env)
+            else:
+                src = MANIFESTS_DIR / "overlays" / app_overlay
+                (out_dir / "all.yaml").write_text(
+                    _run(["kubectl", "kustomize", str(src)], env=k8s_env, timeout=60), encoding="utf-8"
+                )
             _run(
                 [
                     "flux",
@@ -192,17 +197,20 @@ def deploy_gitops(
             _run(["kubectl", "apply", "-f", "-"], env=k8s_env, input_text=rendered, timeout=60)
     finally:
         pve.stop_port_forward(reg_fwd)
-    for name, timeout_s in (("infra", 330), ("app", app_timeout_s)):
-        try:
-            _run(["flux", "reconcile", "source", "oci", f"mvc-{name}", "--timeout=3m"], env=k8s_env, timeout=210)
+    # Reconcile each Kustomization in dependsOn order: Istio CRDs, istiod, platform, then the app.
+    steps = [*((ks, 330) for ks in INFRA_KUSTOMIZATIONS), ("mvc-app", app_timeout_s)]
+    try:
+        for source in ("mvc-infra", "mvc-app"):
+            _run(["flux", "reconcile", "source", "oci", source, "--timeout=3m"], env=k8s_env, timeout=210)
+        for ks, timeout_s in steps:
             _run(
-                ["flux", "reconcile", "kustomization", f"mvc-{name}", "--with-source", f"--timeout={timeout_s // 60}m"],
+                ["flux", "reconcile", "kustomization", ks, f"--timeout={timeout_s // 60}m"],
                 env=k8s_env,
                 timeout=timeout_s + 60,
             )
-        except RuntimeError:
-            _log_flux_diagnostics(k8s_env)
-            raise
+    except RuntimeError:
+        _log_flux_diagnostics(k8s_env)
+        raise
 
 
 def _log_flux_diagnostics(k8s_env: dict[str, str]) -> None:
@@ -296,7 +304,6 @@ def run_iac_e2e_test(
         ssh_user = str(outputs["ssh_user"]["value"])
         k8s_api_port = int(outputs["k8s_api_port"]["value"])
         kubeconfig_cmd = str(outputs["kubeconfig_cmd"]["value"])
-        assert outputs["istio_enabled"]["value"] is True
         assert len(str(outputs["config_sha256"]["value"])) == 64
 
         vm_cfg = pve.pve_ssh(f"qm config {vmid}").stdout

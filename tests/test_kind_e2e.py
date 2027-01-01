@@ -1,7 +1,7 @@
 """Lightweight kind-based end-to-end test (Flux OCI on GHCR + Istio + OTel/Tempo + Prometheus).
 
-Requires an already-bootstrapped kind cluster with Istio and Flux installed (see
-.github/workflows/kind-e2e.yml). No Proxmox, no airgap bundle, and no nested KVM are used.
+Requires an already-bootstrapped kind cluster with Flux installed (see
+.github/workflows/kind-e2e.yml); Flux installs Istio from the mvc-infra artifact. No Proxmox, no airgap bundle, and no nested KVM are used.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from harness.kind_ci import (
     render_ghcr_flux_manifests,
 )
 from harness.observability import wait_for_istio_metrics, wait_for_otel_trace
+from minimal_viable_cloud.infra_artifact import INFRA_KUSTOMIZATIONS, render_infra_artifact
 
 log = logging.getLogger(__name__)
 
@@ -90,15 +91,17 @@ def _deploy_flux_oci_from_ghcr(work_dir: Path) -> None:
     revision = os.environ.get("MVC_KIND_GIT_REV", f"{tag}@sha1:0000000000000000000000000000000000000001").strip()
     secret_name = os.environ.get("MVC_KIND_FLUX_SECRET", "").strip() or None
 
-    targets = (
-        ("infra", MANIFESTS_DIR / "infra"),
-        ("app", MANIFESTS_DIR / "overlays" / KIND_OVERLAY),
-    )
-    for name, src in targets:
+    for name in ("infra", "app"):
         out_dir = work_dir / f"ghcr-{name}"
         out_dir.mkdir(parents=True, exist_ok=True)
-        rendered_kustomize = _run(["kubectl", "kustomize", str(src)], timeout=60)
-        (out_dir / "all.yaml").write_text(rendered_kustomize, encoding="utf-8")
+        if name == "infra":
+            # Same artifact as the MVC path: Flux installs Istio CRDs, then istiod, then the platform.
+            render_infra_artifact(MANIFESTS_DIR, out_dir)
+        else:
+            rendered_kustomize = _run(
+                ["kubectl", "kustomize", str(MANIFESTS_DIR / "overlays" / KIND_OVERLAY)], timeout=60
+            )
+            (out_dir / "all.yaml").write_text(rendered_kustomize, encoding="utf-8")
 
         repo = f"mvc-{name}"
         _run(
@@ -125,10 +128,8 @@ def _deploy_flux_oci_from_ghcr(work_dir: Path) -> None:
 
     for name in ("infra", "app"):
         _run(["flux", "reconcile", "source", "oci", f"mvc-{name}", "--timeout=3m"], timeout=210)
-        _run(
-            ["flux", "reconcile", "kustomization", f"mvc-{name}", "--with-source", "--timeout=5m"],
-            timeout=330,
-        )
+    for ks in (*INFRA_KUSTOMIZATIONS, "mvc-app"):
+        _run(["flux", "reconcile", "kustomization", ks, "--timeout=5m"], timeout=330)
 
 
 def _wait_for_proxies_synced(timeout_s: float = 90.0) -> None:

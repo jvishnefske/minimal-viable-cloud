@@ -318,7 +318,7 @@ def test_plan_and_bootstrap_dry_run_and_safety_guards(tmp_path: Path, monkeypatc
     executed.clear()
     boot_ok = RUNNER.invoke(app, ["bootstrap", str(cluster_dir), "--yes"])
     assert boot_ok.exit_code == 0
-    assert len(executed) == 12
+    assert len(executed) == 14
     assert (cluster_dir / ".rendered" / "infra").is_dir()
     assert (cluster_dir / ".rendered" / "app").is_dir()
 
@@ -375,7 +375,12 @@ def test_templates_helpers_and_errors(tmp_path: Path) -> None:
         overlay="manifests/overlays/nixos",
     )
     assert len(build_plan_commands(tmp_path, cfg, var_file=tmp_path / "v.json")) == 2
-    assert len(build_bootstrap_commands(tmp_path, cfg, var_file=tmp_path / "v.json")) == 12
+    boot = build_bootstrap_commands(tmp_path, cfg, var_file=tmp_path / "v.json")
+    assert len(boot) == 14
+    # Istio is rendered into the mvc-infra artifact and reconciled by Flux, CRDs before istiod before platform.
+    assert boot[2][1:3] == ["-m", "minimal_viable_cloud.infra_artifact"]
+    reconciled = [c[3] for c in boot if c[:3] == ["flux", "reconcile", "kustomization"]]
+    assert reconciled == ["mvc-istio-crds", "mvc-istiod", "mvc-infra", "mvc-app"]
     err = CommandExecutionError(["tofu", "plan"], 3)
     assert err.returncode == 3
 

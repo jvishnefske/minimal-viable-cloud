@@ -1,10 +1,9 @@
-# OS-agnostic Kubernetes platform module:
-# Installs Istio (when enable_istio = true) and minimal Flux CD offline from the airgap mirror.
+# OS-agnostic Kubernetes platform module: installs minimal Flux CD offline from the airgap mirror.
+# Flux then installs Istio and the platform from the mvc-infra OCI artifact (iac/gitops/flux-infra.yaml.tftpl).
 
-resource "null_resource" "istio_and_flux" {
+resource "null_resource" "flux" {
   triggers = {
     cluster_ready_id = var.cluster_ready_id
-    enable_istio     = tostring(var.enable_istio)
   }
 
   provisioner "local-exec" {
@@ -13,43 +12,20 @@ resource "null_resource" "istio_and_flux" {
       SSH_OPTS="-F /dev/null -i ${var.ssh_private_key_path} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR"
       PROXY="ssh $SSH_OPTS -p ${var.proxmox_ssh_port} -W %h:%p root@${var.proxmox_ssh_host}"
       KUBECTL="${var.kubectl_cmd}"
+      MANIFEST=/srv/airgap/manifests/flux-install.yaml
 
-      # Apply CRDs first (wait for Established), then remaining resources cleanly with no blind `|| true`.
-      apply_split_manifest() {
-        local remote_yaml="$1"
-        local extra_flags="$2"
-
+      # Apply CRDs first (wait for Established), then the controllers.
+      split() {
         ssh $SSH_OPTS -p ${var.proxmox_ssh_port} root@${var.proxmox_ssh_host} \
-          "python3 -c 'import sys,re; docs=re.split(r\"(?m)^---\\s*$\", open(sys.argv[1]).read()); print(\"\\n---\\n\".join(d for d in docs if re.search(r\"(?m)^kind:\\s*CustomResourceDefinition\\b\", d)))' $remote_yaml" \
-          | ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} "$KUBECTL apply $extra_flags -f -"
-
-        ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
-          "$KUBECTL wait --for=condition=Established crd --all --timeout=2m"
-
-        ssh $SSH_OPTS -p ${var.proxmox_ssh_port} root@${var.proxmox_ssh_host} \
-          "python3 -c 'import sys,re; docs=re.split(r\"(?m)^---\\s*$\", open(sys.argv[1]).read()); print(\"\\n---\\n\".join(d for d in docs if d.strip() and not re.search(r\"(?m)^kind:\\s*CustomResourceDefinition\\b\", d)))' $remote_yaml" \
-          | ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} "$KUBECTL apply $extra_flags -f -"
+          "python3 -c 'import sys,re; docs=re.split(r\"(?m)^---\\s*$\", open(sys.argv[1]).read()); crd=sys.argv[2]==\"crds\"; print(\"\\n---\\n\".join(d for d in docs if d.strip() and crd == bool(re.search(r\"(?m)^kind:\\s*CustomResourceDefinition\\b\", d))))' $MANIFEST $1"
       }
+      on_vm() { ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} "$@"; }
 
-      if [ "${var.enable_istio}" = "true" ]; then
-        apply_split_manifest /srv/airgap/manifests/istio-install.yaml "--server-side --force-conflicts"
-        if ! ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} bash -s <<WAITISTIO
-set -euo pipefail
-$KUBECTL -n istio-system wait --for=condition=Available deployment/istiod --timeout=4m
-$KUBECTL wait --for='jsonpath={.webhooks[0].clientConfig.caBundle}' mutatingwebhookconfiguration/istio-sidecar-injector --timeout=60s
-WAITISTIO
-        then
-          ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
-            "$KUBECTL -n kube-system get pods -o wide; $KUBECTL -n istio-system get pods -o wide; $KUBECTL -n istio-system describe pods; $KUBECTL -n istio-system logs deploy/istiod --tail=50 || true" >&2 || true
-          exit 1
-        fi
-      fi
-
-      apply_split_manifest /srv/airgap/manifests/flux-install.yaml ""
-      if ! ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
-        "$KUBECTL -n flux-system wait --for=condition=Available deployment/source-controller deployment/kustomize-controller --timeout=4m"; then
-        ssh $SSH_OPTS -o "ProxyCommand=$PROXY" ${var.ssh_user}@${var.vm_ip} \
-          "$KUBECTL -n flux-system get pods -o wide; $KUBECTL -n flux-system describe pods || true" >&2 || true
+      split crds | on_vm "$KUBECTL apply -f -"
+      on_vm "$KUBECTL wait --for=condition=Established crd --all --timeout=2m"
+      split rest | on_vm "$KUBECTL apply -f -"
+      if ! on_vm "$KUBECTL -n flux-system wait --for=condition=Available deployment/source-controller deployment/kustomize-controller --timeout=4m"; then
+        on_vm "$KUBECTL -n flux-system get pods -o wide; $KUBECTL -n flux-system describe pods || true" >&2 || true
         exit 1
       fi
     EOT

@@ -82,7 +82,6 @@ You can swap in `tests/test_iac_ubuntu_core.py` (Ubuntu Core 26 + MicroK8s) or `
    ```json
    {
      "os_variant": "fedora-coreos",
-     "enable_istio": true,
      "proxmox_endpoint": "https://<PVE_HOST>:8006/api2/json",
      "proxmox_password_file": "/path/to/proxmox_password.txt",
      "proxmox_node": "<PVE_NODE_NAME>",
@@ -126,7 +125,8 @@ Once `KUBECONFIG` points at your cluster and an OCI registry is reachable at `<R
 ```bash
 # Render infra and app manifests
 mkdir -p /tmp/gitless-infra /tmp/gitless-app
-kubectl kustomize manifests/infra > /tmp/gitless-infra/all.yaml
+# Istio CRDs + istiod (istioctl manifest generate) + platform: Flux installs Istio, not Terraform
+python -m minimal_viable_cloud.infra_artifact manifests /tmp/gitless-infra
 kubectl kustomize manifests/overlays/fedora-coreos > /tmp/gitless-app/all.yaml
 
 # Push both OCI artifacts (omit --insecure-registry when using TLS)
@@ -149,7 +149,9 @@ Render [iac/gitops/flux-infra.yaml.tftpl](../iac/gitops/flux-infra.yaml.tftpl) a
 kubectl apply -f flux-infra.yaml
 kubectl apply -f flux-app.yaml
 flux reconcile source oci mvc-infra --timeout=3m
-flux reconcile kustomization mvc-infra --with-source --timeout=5m
+flux reconcile kustomization mvc-istio-crds --timeout=5m
+flux reconcile kustomization mvc-istiod --timeout=5m
+flux reconcile kustomization mvc-infra --timeout=5m
 flux reconcile source oci mvc-app --timeout=3m
 flux reconcile kustomization mvc-app --with-source --timeout=5m
 ```

@@ -154,7 +154,7 @@ def test_build_tf_vars(tmp_path: Path) -> None:
         work_dir=tmp_path,
     )
     assert payload["os_variant"] == "fedora-coreos"
-    assert payload["enable_istio"] is True
+    assert "enable_istio" not in payload  # Flux installs Istio; Terraform has no Istio switch
     assert payload["work_dir"] == str(tmp_path)
     assert payload["vm_id"] == 201
     assert payload["airgap_ca_pem"].startswith("-----BEGIN CERTIFICATE-----")

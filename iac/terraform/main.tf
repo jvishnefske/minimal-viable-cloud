@@ -25,7 +25,6 @@ module "fedora_coreos" {
   ssh_public_key       = local.ssh_public_key
   airgap_http_base     = var.airgap_http_base
   airgap_ca_pem        = var.airgap_ca_pem
-  enable_istio         = var.enable_istio
   oci_images           = var.oci_images
 }
 
@@ -72,7 +71,6 @@ module "nixos" {
   ssh_public_key       = local.ssh_public_key
   airgap_http_base     = var.airgap_http_base
   airgap_ca_pem        = var.airgap_ca_pem
-  enable_istio         = var.enable_istio
   oci_images           = var.oci_images
   cluster_token        = var.cluster_token
 }
@@ -108,7 +106,7 @@ locals {
   }
 }
 
-# OS-agnostic Kubernetes platform layer: installs Istio (optional) + minimal Flux CD offline.
+# OS-agnostic Kubernetes platform layer: installs minimal Flux CD offline; Flux installs Istio.
 module "k8s_platform" {
   source = "./modules/k8s_platform"
 
@@ -119,6 +117,5 @@ module "k8s_platform" {
   ssh_user             = local.active_os.ssh_user
   kubectl_cmd          = local.active_os.kubectl_cmd
   airgap_http_base     = var.airgap_http_base
-  enable_istio         = var.enable_istio
   cluster_ready_id     = local.active_os.k8s_ready_id
 }

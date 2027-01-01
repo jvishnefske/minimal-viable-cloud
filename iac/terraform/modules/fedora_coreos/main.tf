@@ -27,7 +27,6 @@ data "external" "ignition" {
       ssh_user         = local.ssh_user
       ssh_public_key   = var.ssh_public_key
       hostname         = var.nodes[count.index].name
-      enable_istio     = tostring(var.enable_istio)
       airgap_http_base = var.airgap_http_base
       airgap_ca_pem    = var.airgap_ca_pem
     })
