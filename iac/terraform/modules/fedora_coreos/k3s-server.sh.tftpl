@@ -23,16 +23,33 @@ sudo env \
   sh /tmp/k3s-install.sh
 set -x
 
-# Wait (kubectl watch stream, bounded) until READY_NODES nodes report Ready.
-export READY_NODES
-timeout 300 bash -c '
-  exec 3< <(exec sudo /usr/local/bin/k3s kubectl get nodes --watch --no-headers)
-  pid=$!
-  trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
-  awk '\''{ state[$1] = $2; n = 0; for (k in state) if (state[k] ~ /(^|,)Ready(,|$)/) n++; if (n >= ENVIRON["READY_NODES"] + 0) { ok = 1; exit } } END { exit !ok }'\'' <&3
-'
-sudo /usr/local/bin/k3s kubectl get nodes -o wide
+# Wait until READY_NODES nodes report Ready (deadline 300 s). Re-check after every node
+# change; a watch that ends early (API restart, closed stream) is simply re-opened.
+KUBECTL="sudo /usr/local/bin/k3s kubectl"
+nodes_ready() {
+  $KUBECTL get nodes --no-headers 2>/dev/null \
+    | awk -v want="$READY_NODES" '$2 ~ /(^|,)Ready(,|$)/ { n++ } END { exit !(n >= want) }'
+}
+set +x
+deadline=$((SECONDS + 300))
+until nodes_ready; do
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "timed out waiting for $READY_NODES Ready node(s)" >&2
+    $KUBECTL get nodes -o wide || true
+    exit 1
+  fi
+  # Block until the next node event (or 30 s); the bounded watcher never holds the SSH channel.
+  exec 3< <(exec timeout 30 $KUBECTL get nodes --watch-only --no-headers </dev/null 2>/dev/null)
+  read -r -u 3 _event || true
+  exec 3<&-
+done
+set -x
+$KUBECTL get nodes -o wide
 
+# calico/coredns/pause tarballs are MicroK8s' (Ubuntu Core); k3s brings its own in the airgap tarball.
 for img in ${join(" ", oci_images)}; do
+  case "$img" in
+    *calico*|*coredns*|*pause*) continue ;;
+  esac
   $CURL "${airgap_http_base}/oci-images/$img" | sudo /usr/local/bin/k3s ctr images import -
 done
