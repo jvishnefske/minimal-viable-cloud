@@ -1,5 +1,5 @@
 # Pinned upstream Kubernetes manifests. They are NOT committed: `python -m harness.upstream_manifests
-# fetch` downloads each GitHub release asset (or copies it from an airgap bundle with --from), refuses
+# fetch` downloads each GitHub release asset (or copies it from the airgap bundle with --offline), refuses
 # it unless its sha256 matches, and only then writes it into `dir`, where a kustomization.yaml lists it.
 # CI runs the fetch before rendering manifests; scripts/prepare_airgap_bundle.py stores the verified
 # files in airgap-bundle/upstream-manifests/ for offline checkouts.

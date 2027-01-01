@@ -326,7 +326,7 @@ def prepare_upstream_manifests(out_dir: Path, *, lock: Path | None = None, opene
     """Download the release manifests pinned in ci/manifests.lock into `out_dir`, sha256-verified.
 
     An offline checkout restores them with
-    `python -m harness.upstream_manifests fetch --from airgap-bundle/upstream-manifests`.
+    `python -m harness.upstream_manifests fetch --offline`.
     """
     um = _upstream_manifests()
     kwargs = {} if opener is None else {"opener": opener}

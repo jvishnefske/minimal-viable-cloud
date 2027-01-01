@@ -31,8 +31,8 @@ MVC ships one worked database example: an HA PostgreSQL cluster run by the
 
 The fetch refuses a download whose sha256 differs from the lock and leaves nothing behind. Offline,
 restore it from the airgap bundle instead (`scripts/prepare_airgap_bundle.py` stores it in
-`airgap-bundle/upstream-manifests/`): `python -m harness.upstream_manifests fetch --from
-airgap-bundle/upstream-manifests`.
+`airgap-bundle/upstream-manifests/`): `python -m harness.upstream_manifests fetch --offline`
+(set `MVC_BUNDLE_DIR` when the bundle is not at `airgap-bundle/`).
 
 CRDs are larger than the 256 KiB client-side-apply annotation limit, so the operator needs
 **server-side apply** (Flux does this by default). The `Cluster` CRD must exist before the cluster

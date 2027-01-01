@@ -17,7 +17,7 @@ import pytest
 import yaml
 
 from harness import upstream_manifests as um
-from harness.config import REPO_ROOT
+from harness.config import BUNDLE_DIR, BUNDLE_UPSTREAM_MANIFESTS_DIR, REPO_ROOT
 from scripts.prepare_airgap_bundle import UPSTREAM_MANIFESTS_SUBDIR, build_manifest, prepare_upstream_manifests
 
 pytestmark = pytest.mark.unit
@@ -148,8 +148,9 @@ def test_loads_lock_builds_quoted_release_url_and_destination(tmp_path: Path) ->
     ],
 )
 def test_lock_rejects_malformed_fields(field: str, value: str) -> None:
+    text = _lock_text(**{field: value})
     with pytest.raises(ValueError, match=f"manifests.demo.{field}"):
-        um.loads_manifest_lock(_lock_text(**{field: value}))
+        um.loads_manifest_lock(text)
 
 
 @pytest.mark.parametrize(
@@ -189,9 +190,9 @@ def test_fetch_downloads_pinned_url_and_writes_only_verified_bytes(tmp_path: Pat
 
 
 def test_fetch_refuses_checksum_mismatch_and_writes_nothing(tmp_path: Path) -> None:
-    pin = _pin()
+    pin, opener = _pin(), FakeOpener(PAYLOAD + b"# tampered\n")
     with pytest.raises(um.ChecksumMismatchError, match=f"lock pins {pin.sha256}"):
-        um.fetch_manifest(pin, root=tmp_path, opener=FakeOpener(PAYLOAD + b"# tampered\n"))
+        um.fetch_manifest(pin, root=tmp_path, opener=opener)
     dest = pin.dest(tmp_path)
     assert not dest.exists()
     assert _leftovers(dest.parent) == []
@@ -202,8 +203,9 @@ def test_fetch_keeps_a_stale_file_when_the_replacement_does_not_verify(tmp_path:
     dest = pin.dest(tmp_path)
     dest.parent.mkdir(parents=True)
     dest.write_bytes(b"locally edited\n")
+    wrong = FakeOpener(b"also wrong\n")
     with pytest.raises(um.ChecksumMismatchError):
-        um.fetch_manifest(pin, root=tmp_path, opener=FakeOpener(b"also wrong\n"))
+        um.fetch_manifest(pin, root=tmp_path, opener=wrong)
     assert dest.read_bytes() == b"locally edited\n"
     # A matching download then replaces the edited copy with the upstream bytes.
     um.fetch_manifest(pin, root=tmp_path, opener=FakeOpener(PAYLOAD))
@@ -233,16 +235,16 @@ def test_fetch_from_airgap_directory_copies_and_verifies(tmp_path: Path) -> None
 
 
 def test_fetch_from_airgap_directory_without_the_asset_fails_cleanly(tmp_path: Path) -> None:
-    pin = _pin()
+    pin, empty = _pin(), tmp_path / "empty"
     with pytest.raises(FileNotFoundError):
-        um.fetch_manifest(pin, root=tmp_path, source_dir=tmp_path / "empty", opener=_no_network)
+        um.fetch_manifest(pin, root=tmp_path, source_dir=empty, opener=_no_network)
     assert _leftovers(pin.dest(tmp_path).parent) == []
 
 
 def test_copy_refuses_oversized_downloads() -> None:
-    out = io.BytesIO()
+    src, out = io.BytesIO(b"123456789"), io.BytesIO()
     with pytest.raises(ValueError, match="exceeds 8 bytes"):
-        um._copy_hashed(io.BytesIO(b"123456789"), out, limit=8)
+        um._copy_hashed(src, out, limit=8)
     assert um._copy_hashed(io.BytesIO(b"12345678"), io.BytesIO(), limit=8) == _sha(b"12345678")
 
 
@@ -284,16 +286,19 @@ def test_https_open_uses_https_only_redirects_and_a_timeout(monkeypatch: pytest.
     }
 
 
-@pytest.mark.parametrize(("target", "allowed"), [("https://objects.example/x.yaml", True), ("http://x/y", False)])
-def test_redirects_are_followed_only_to_https(target: str, allowed: bool) -> None:
+def test_redirects_are_followed_to_https() -> None:
+    req = urllib.request.Request("https://github.com/example/demo/releases/download/v1/demo.yaml")
+    new = um._HttpsOnlyRedirects().redirect_request(req, io.BytesIO(), 302, "Found", {}, "https://objects.example/x")
+    assert new is not None
+    assert new.full_url == "https://objects.example/x"
+
+
+def test_redirects_to_plain_http_are_refused() -> None:
     handler = um._HttpsOnlyRedirects()
     req = urllib.request.Request("https://github.com/example/demo/releases/download/v1/demo.yaml")
-    if allowed:
-        new = handler.redirect_request(req, io.BytesIO(), 302, "Found", {}, target)
-        assert new is not None and new.full_url == target
-    else:
-        with pytest.raises(urllib.error.URLError, match="non-HTTPS"):
-            handler.redirect_request(req, io.BytesIO(), 302, "Found", {}, target)
+    fp = io.BytesIO()
+    with pytest.raises(urllib.error.URLError, match="non-HTTPS"):
+        handler.redirect_request(req, fp, 302, "Found", {}, "http://objects.example/x")
 
 
 # --- CLI -----------------------------------------------------------------------------------
@@ -303,7 +308,7 @@ def _cli(tmp_path: Path, *args: str, opener: Callable[[str], AbstractContextMana
     lock = tmp_path / "manifests.lock"
     if not lock.exists():
         lock.write_text(_lock_text(), encoding="utf-8")
-    return um.main([*args, "--lock", str(lock), "--root", str(tmp_path / "root")], opener=opener)
+    return um.main(list(args), lock=lock, root=tmp_path / "root", bundle_dir=tmp_path / "bundle", opener=opener)
 
 
 def test_cli_verify_fetch_verify_round_trip(tmp_path: Path) -> None:
@@ -312,18 +317,33 @@ def test_cli_verify_fetch_verify_round_trip(tmp_path: Path) -> None:
     assert _cli(tmp_path, "verify") == 0
 
 
-def test_cli_fetch_reports_mismatch_and_missing_source_as_failure(tmp_path: Path) -> None:
+def test_cli_fetch_reports_mismatch_as_failure(tmp_path: Path) -> None:
     assert _cli(tmp_path, "fetch", opener=FakeOpener(b"wrong\n")) == 1
-    assert _cli(tmp_path, "fetch", "--from", str(tmp_path / "no-such-bundle")) == 1
+    assert _cli(tmp_path, "verify") == 1
+
+
+def test_cli_offline_fetch_copies_from_the_bundle_only(tmp_path: Path) -> None:
+    assert _cli(tmp_path, "fetch", "--offline") == 1  # bundle has no asset yet; never downloads
     bundle = tmp_path / "bundle"
     bundle.mkdir()
     (bundle / "demo-1.2.3.yaml").write_bytes(PAYLOAD)
-    assert _cli(tmp_path, "fetch", "--from", str(bundle)) == 0
+    assert _cli(tmp_path, "fetch", "--offline") == 0
+    assert _pin().dest(tmp_path / "root").read_bytes() == PAYLOAD
+
+
+def test_cli_takes_no_path_arguments(tmp_path: Path) -> None:
+    path_arg = str(tmp_path)
+    with pytest.raises(SystemExit):
+        _cli(tmp_path, "fetch", "--from", path_arg)
 
 
 def test_cli_rejects_unknown_names(tmp_path: Path) -> None:
     with pytest.raises(SystemExit, match="unknown manifest name"):
         _cli(tmp_path, "verify", "nope")
+
+
+def test_default_offline_source_is_the_bundle_upstream_manifests_dir() -> None:
+    assert BUNDLE_UPSTREAM_MANIFESTS_DIR == BUNDLE_DIR / UPSTREAM_MANIFESTS_SUBDIR
 
 
 # --- airgap bundle -------------------------------------------------------------------------
@@ -335,8 +355,9 @@ def test_airgap_bundle_carries_verified_upstream_manifests_with_checksums(tmp_pa
     bundle = tmp_path / "airgap-bundle"
     out = bundle / UPSTREAM_MANIFESTS_SUBDIR
 
+    tampered = FakeOpener(b"tampered\n")
     with pytest.raises(um.ChecksumMismatchError):
-        prepare_upstream_manifests(out, lock=lock, opener=FakeOpener(b"tampered\n"))
+        prepare_upstream_manifests(out, lock=lock, opener=tampered)
     assert list(out.iterdir()) == []
 
     opener = FakeOpener(PAYLOAD)

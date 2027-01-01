@@ -6,8 +6,8 @@ the asset over HTTPS (or copies it from an airgap bundle directory), refuses it 
 matches, and only then moves it into place, so ``kubectl kustomize`` renders exactly the upstream
 bytes. The fetched files are gitignored.
 
-    python -m harness.upstream_manifests fetch                          # online, from GitHub
-    python -m harness.upstream_manifests fetch --from airgap-bundle/upstream-manifests   # offline
+    python -m harness.upstream_manifests fetch             # online, from GitHub
+    python -m harness.upstream_manifests fetch --offline   # from $MVC_BUNDLE_DIR/upstream-manifests
     python -m harness.upstream_manifests verify
 """
 
@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
-from harness.config import REPO_ROOT
+from harness.config import BUNDLE_UPSTREAM_MANIFESTS_DIR, REPO_ROOT
 
 log = logging.getLogger(__name__)
 
@@ -41,13 +41,14 @@ MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 DOWNLOAD_TIMEOUT_S = 120
 _CHUNK = 1024 * 1024
 
+# re.ASCII: \w is exactly [A-Za-z0-9_], never other Unicode letters or digits.
 _KEY_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 # GitHub owner (alphanumerics and hyphens) / repository name; "." and ".." are not repository names.
-_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$")
-_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
-_ASSET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,250}\.ya?ml$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.{1,2}$)[\w.-]{1,100}$", re.ASCII)
+_TAG_RE = re.compile(r"^[A-Za-z0-9][\w.+-]{0,127}$", re.ASCII)
+_ASSET_RE = re.compile(r"^[A-Za-z0-9][\w.+-]{0,250}\.ya?ml$", re.ASCII)
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_DIR_PART_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+_DIR_PART_RE = re.compile(r"^\w[\w.-]{0,127}$", re.ASCII)
 _DIR_ROOT = "manifests"
 
 Opener = Callable[[str], AbstractContextManager[IO[bytes]]]
@@ -246,34 +247,39 @@ def _select(pins: dict[str, ManifestPin], names: Sequence[str]) -> list[Manifest
     return [pins[n] for n in names] if names else list(pins.values())
 
 
-def main(argv: Sequence[str] | None = None, *, opener: Opener = _https_open) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    lock: Path = LOCK_FILE,
+    root: Path = REPO_ROOT,
+    bundle_dir: Path = BUNDLE_UPSTREAM_MANIFESTS_DIR,
+    opener: Opener = _https_open,
+) -> int:
+    """CLI entry point. Paths come from the repository layout and MVC_BUNDLE_DIR, never from argv."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description="Fetch or verify the pinned upstream manifests in ci/manifests.lock.")
     parser.add_argument("command", choices=("fetch", "verify"))
     parser.add_argument("names", nargs="*", help="Lock entries to act on (default: all)")
-    parser.add_argument("--lock", type=Path, default=LOCK_FILE, help="Lock file (default: ci/manifests.lock)")
-    parser.add_argument("--root", type=Path, default=REPO_ROOT, help="Checkout root the lock's dirs are under")
     parser.add_argument(
-        "--from",
-        dest="source_dir",
-        type=Path,
-        default=None,
-        help="Copy assets from this directory (e.g. airgap-bundle/upstream-manifests) instead of downloading",
+        "--offline",
+        action="store_true",
+        help="Copy assets from the airgap bundle ($MVC_BUNDLE_DIR/upstream-manifests) instead of downloading",
     )
     args = parser.parse_args(argv)
-    pins = _select(load_manifest_lock(args.lock), args.names)
+    pins = _select(load_manifest_lock(lock), args.names)
 
     if args.command == "verify":
-        bad = [pin for pin in pins if not is_verified(pin, pin.dest(args.root))]
+        bad = [pin for pin in pins if not is_verified(pin, pin.dest(root))]
         for pin in bad:
-            log.error("%s: %s is missing or does not match sha256 %s", pin.key, pin.dest(args.root), pin.sha256)
+            log.error("%s: %s is missing or does not match sha256 %s", pin.key, pin.dest(root), pin.sha256)
         return 1 if bad else 0
 
+    source_dir = bundle_dir if args.offline else None
     try:
         for pin in pins:
-            fetch_manifest(pin, root=args.root, source_dir=args.source_dir, opener=opener)
-    except (ChecksumMismatchError, OSError) as exc:
-        log.error("%s", exc)
+            fetch_manifest(pin, root=root, source_dir=source_dir, opener=opener)
+    except (ChecksumMismatchError, OSError):
+        log.exception("could not place a verified copy of every pinned manifest")
         return 1
     return 0
 

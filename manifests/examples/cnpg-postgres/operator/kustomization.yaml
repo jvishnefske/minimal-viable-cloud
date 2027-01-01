@@ -5,7 +5,7 @@ kind: Kustomization
 # (creates the `cnpg-system` namespace, CRDs, RBAC, webhooks and the controller Deployment).
 # It is not committed: ci/manifests.lock pins the release asset by sha256, and
 #   python -m harness.upstream_manifests fetch
-# downloads it here (or, offline, copies it with --from airgap-bundle/upstream-manifests) and
+# downloads it here (or, with --offline, copies it from airgap-bundle/upstream-manifests) and
 # refuses it unless the checksum matches. Run that before rendering this directory.
 #
 # The CRDs exceed the 256 KiB client-side-apply annotation limit: apply with
