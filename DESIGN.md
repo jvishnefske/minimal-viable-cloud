@@ -36,7 +36,7 @@ Each OS test executes 5 minimal steps outside `iac/`:
 2. **Generate gitless GitOps manifest**: `kubectl kustomize` + `flux push artifact --insecure-registry` + apply `OCIRepository`/`Kustomization`
 3. **Reconcile Flux**: `flux reconcile source oci` + `flux reconcile kustomization --with-source`
 4. **Call service**: synchronous Connect RPC `TimeIntervalService/GetInterval` → `TimeService/GetTime` over Istio `STRICT` mTLS (`time-interval-client --once`)
-5. **Verify exact OTel trace & screenshot Grafana**: fetches the exact `trace_id` from step 4 in Tempo, asserts all 3 Connect RPC services and per-hop Istio Envoy proxy spans (`client → interval-server` and `interval-server → time-server`), and captures `output/grafana-fedora-coreos.png` and `output/grafana-ubuntu-core.png`.
+5. **Verify exact OTel trace & screenshot Grafana**: fetches the exact `trace_id` from step 4 in Tempo, asserts all 3 Connect RPC services and the per-hop Istio waypoint spans (`client → interval-server` and `interval-server → time-server`, one span each from the ambient waypoint `waypoint.mvc`), and captures `output/grafana-fedora-coreos.png` and `output/grafana-ubuntu-core.png`.
 
 ## Host Requirements & Configuration
 

@@ -27,7 +27,7 @@ if err != nil {
 
 Why this pattern works everywhere:
 - **Local dev:** `TIME_SERVER_ADDR=127.0.0.1:8080`
-- **Same-namespace Kubernetes/Istio:** `TIME_SERVER_ADDR=time-server:8080` (resolved via CoreDNS + Istio sidecar mTLS)
+- **Same-namespace Kubernetes/Istio:** `TIME_SERVER_ADDR=time-server:8080` (resolved via CoreDNS; ztunnel adds mTLS)
 - **Cross-namespace or hybrid-cloud federation:** Override only the env var in an overlay (e.g. `time-server.prod.svc.cluster.local:8080` or a federated gateway hostname) with zero code changes.
 
 If your service is written in another language (Python, Rust, Node, Java), mirror the same rule: accept `<UPSTREAM>_ADDR` as `host:port`, default the scheme to `http://`, pass W3C `traceparent` headers, and export OTLP traces to `OTEL_EXPORTER_OTLP_ENDPOINT` (`tempo:4318`).
@@ -119,7 +119,7 @@ resources:
 ```
 
 Key checklist for the manifest:
-- `metadata.namespace: mvc` (inherits `istio-injection: enabled` and `STRICT` mTLS from `manifests/infra/`).
+- `metadata.namespace: mvc` (inherits the ambient mesh labels and `STRICT` mTLS from `manifests/infra/`).
 - `Service.spec.ports[].name` starts with `http-` (or `http`) **and** `appProtocol: http`.
 - No `http://` or `https://` URLs inside `env` values.
 

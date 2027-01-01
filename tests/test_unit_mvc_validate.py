@@ -15,7 +15,7 @@ from minimal_viable_cloud.status import CLOUD_STATUS_MARKER
 from minimal_viable_cloud.validate import (
     check_gitless,
     check_istio_ports,
-    check_namespace_injection,
+    check_namespace_mesh,
     check_pinned_images,
     format_validation_report,
     format_validation_report_markdown,
@@ -32,7 +32,7 @@ kind: Namespace
 metadata:
   name: demo
   labels:
-    istio-injection: enabled
+    istio.io/dataplane-mode: ambient
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -82,7 +82,7 @@ def test_validate_manifests_happy_path_with_mock_istioctl(tmp_path: Path) -> Non
     assert by_name["gitless"].status == "OK"
     assert by_name["pinned-images"].status == "OK"
     assert by_name["istio-ports"].status == "OK"
-    assert by_name["istio-injection"].status == "OK"
+    assert by_name["istio-mesh"].status == "OK"
     assert by_name["istioctl-analyze"].status == "OK"
     assert "Summary: PASS" in format_validation_report(report)
 
@@ -106,7 +106,7 @@ def test_validate_manifests_catches_contract_violations(tmp_path: Path) -> None:
     assert check_gitless(bad_docs).status == "FAIL"
     assert check_pinned_images(bad_docs).status == "FAIL"
     assert check_istio_ports(bad_docs).status == "FAIL"
-    assert check_namespace_injection(bad_docs).status == "FAIL"
+    assert check_namespace_mesh(bad_docs).status == "FAIL"
 
     missing = tmp_path / "does-not-exist"
     report = validate_manifests(missing, istioctl_bin="")

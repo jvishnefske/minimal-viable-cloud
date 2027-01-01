@@ -33,6 +33,7 @@ SYSTEM_NAMESPACES = frozenset(
 _MISSING_CRD_PHRASE = "the server doesn't have a resource type"
 _ISTIO_SYSTEM = "istio-system"
 _ISTIO_PROXY = "istio-proxy"
+_AMBIENT_REDIRECTION = "ambient.istio.io/redirection"
 _METADATA = "metadata"
 _NAMESPACE = "namespace"
 _STATUS = "status"
@@ -69,7 +70,7 @@ class FluxResourceStatus(BaseModel):
 
 
 class WorkloadStatus(BaseModel):
-    """Readiness and Istio sidecar summary for a Deployment, StatefulSet, or standalone Pod."""
+    """Readiness and Istio mesh membership for a Deployment, StatefulSet, or standalone Pod."""
 
     namespace: str
     name: str
@@ -77,7 +78,8 @@ class WorkloadStatus(BaseModel):
     ready_replicas: int
     desired_replicas: int
     ready: bool
-    istio_sidecar: bool
+    # "ambient" (ztunnel-captured), "sidecar" (istio-proxy container), or "" (not in the mesh).
+    istio_mesh: str
     message: str = ""
 
 
@@ -332,7 +334,11 @@ def parse_namespace_filter(raw_values: list[str] | None) -> list[str]:
     return result
 
 
-def _pod_has_istio_sidecar(pod: dict[str, Any]) -> bool:
+def _pod_mesh_mode(pod: dict[str, Any]) -> str:
+    """Return ambient (ztunnel-captured), sidecar (istio-proxy container) or an empty string."""
+    annotations = (pod.get(_METADATA) or {}).get("annotations") or {}
+    if annotations.get(_AMBIENT_REDIRECTION) == "enabled":
+        return "ambient"
     status = pod.get(_STATUS) or {}
     spec = pod.get("spec") or {}
     groups = (
@@ -341,7 +347,8 @@ def _pod_has_istio_sidecar(pod: dict[str, Any]) -> bool:
         spec.get("containers") or [],
         spec.get("initContainers") or [],
     )
-    return any(isinstance(c, dict) and c.get("name") == _ISTIO_PROXY for group in groups for c in group)
+    has_proxy = any(isinstance(c, dict) and c.get("name") == _ISTIO_PROXY for group in groups for c in group)
+    return "sidecar" if has_proxy else ""
 
 
 def _container_issue(statuses: Any) -> str:
@@ -410,7 +417,7 @@ def _build_controller_workload(item: dict[str, Any], ns_pods: list[dict[str, Any
     match_labels = (spec.get("selector") or {}).get("matchLabels") or {}
     matched = [p for p in ns_pods if _pod_matches_labels(p, match_labels)]
     matched_names = {str((p.get(_METADATA) or {}).get("name") or "") for p in matched}
-    has_sidecar = any(_pod_has_istio_sidecar(p) for p in matched)
+    mesh_modes = sorted({mode for p in matched if (mode := _pod_mesh_mode(p))})
 
     message = ""
     if not ready:
@@ -425,7 +432,7 @@ def _build_controller_workload(item: dict[str, Any], ns_pods: list[dict[str, Any
             ready_replicas=ready_replicas,
             desired_replicas=desired,
             ready=ready,
-            istio_sidecar=has_sidecar,
+            istio_mesh="+".join(mesh_modes),
             message=message,
         ),
         matched_names,
@@ -477,7 +484,7 @@ def extract_workloads(
                     ready_replicas=1 if pod_ready else 0,
                     desired_replicas=1,
                     ready=pod_ready,
-                    istio_sidecar=_pod_has_istio_sidecar(pod),
+                    istio_mesh=_pod_mesh_mode(pod),
                     message="" if pod_ready else _pod_failure_message(pod),
                 )
             )
@@ -833,11 +840,11 @@ def format_cluster_status(status: ClusterStatus) -> str:
         lines.append("Workloads:")
         for w in status.workloads:
             state = "READY" if w.ready else "NOT READY"
-            sidecar = "2/2" if w.istio_sidecar else "no-sidecar"
+            mesh = w.istio_mesh or "no-mesh"
             suffix = f" ({w.message})" if w.message else ""
             lines.append(
                 f"  [{state:<9}] {w.namespace}/{w.kind}/{w.name} "
-                f"{w.ready_replicas}/{w.desired_replicas} [{sidecar}]{suffix}"
+                f"{w.ready_replicas}/{w.desired_replicas} [{mesh}]{suffix}"
             )
 
     if status.probes:
@@ -879,15 +886,15 @@ def _md_workloads_section(workloads: list[WorkloadStatus]) -> list[str]:
     lines = [
         "### Workloads",
         "",
-        "| Namespace | Workload | Kind | Ready | Istio Sidecar | Message |",
+        "| Namespace | Workload | Kind | Ready | Istio Mesh | Message |",
         "|---|---|---|---|---|---|",
     ]
     for w in workloads:
         ready_str = f"{'✅' if w.ready else '❌'} {w.ready_replicas}/{w.desired_replicas}"
-        sidecar_str = "yes" if w.istio_sidecar else "no"
+        mesh_str = w.istio_mesh or "no"
         lines.append(
             f"| `{_md_cell(w.namespace)}` | `{_md_cell(w.name)}` | {w.kind} "
-            f"| {ready_str} | {sidecar_str} | {_md_cell(w.message)} |"
+            f"| {ready_str} | {mesh_str} | {_md_cell(w.message)} |"
         )
     lines.append("")
     return lines
