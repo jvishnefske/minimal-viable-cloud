@@ -87,9 +87,17 @@ def build_tf_vars(
     guest_cfg: dict[str, Any],
     work_dir: Path,
 ) -> dict[str, Any]:
-    """Build the Terraform/OpenTofu variables payload for a guest OS test run."""
-    return {
-        "os_variant": str(guest_cfg["distro"]),
+    """Build the Terraform/OpenTofu variables payload for a guest OS test run.
+
+    A guest config with ``nodes`` (HA) sets ``node_count``/``ha_nodes``; the last node is the
+    single-node ``vm_*`` stand-in and the API endpoint the module reports.
+    """
+    nodes = list(guest_cfg.get("nodes", []))
+    if nodes:
+        last = nodes[-1]
+        guest_cfg = {**guest_cfg, "vmid": last["vm_id"], "name": last["name"], "ip": last["ip"], "mac": last["mac"]}
+    payload = {
+        "os_variant": str(guest_cfg.get("os_variant", guest_cfg["distro"])),
         "enable_istio": True,
         "proxmox_endpoint": api_base,
         "proxmox_password_file": str(password_file),
@@ -113,6 +121,9 @@ def build_tf_vars(
         "snap_install_order": list(snap_install_order),
         "work_dir": str(work_dir),
     }
+    if nodes:
+        payload |= {"node_count": len(nodes), "ha_nodes": nodes}
+    return payload
 
 
 def assert_istio_sidecars_ready(pods: list[dict[str, Any]], apps: tuple[str, ...] = MESH_APPS) -> None:

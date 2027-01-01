@@ -35,5 +35,5 @@ output "platform_ready_id" {
 }
 
 output "ha_nodes" {
-  value = var.os_variant == "fedora-coreos-ha" ? module.fedora_coreos_ha[0].ha_nodes : []
+  value = var.node_count > 1 ? module.fedora_coreos[0].nodes : []
 }

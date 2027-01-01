@@ -11,7 +11,7 @@ Pytest suite split into fast offline unit tests (run in CI with no VM) and airga
 - **End-to-End (`pytest -m e2e`)** — Requires nested KVM and a prepared `airgap-bundle/` (untested in no-VM environments):
   - [test_proxmox_harness.py](test_proxmox_harness.py) — Proxmox API health, Ceph `vm-pool`, and airgap egress blocking.
   - [test_iac_fedora_coreos.py](test_iac_fedora_coreos.py), [test_iac_ubuntu_core.py](test_iac_ubuntu_core.py), [test_iac_nixos.py](test_iac_nixos.py) — 1-server IaC + Istio + gitless Flux + OTel trace + Grafana checks.
-- **Rolling HA (`pytest -m rolling`)** — [test_rolling_poweroff.py](test_rolling_poweroff.py): 5-step hard power-off resilience test on 3-node `fedora-coreos-ha`.
+- **Rolling HA (`pytest -m rolling`)** — [test_rolling_poweroff.py](test_rolling_poweroff.py): 5-step hard power-off resilience test on 3-node Fedora CoreOS (`node_count = 3`, HA overlay `fedora-coreos-ha`).
 
 ## Run Locally
 

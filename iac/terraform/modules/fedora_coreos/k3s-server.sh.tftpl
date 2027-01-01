@@ -1,0 +1,38 @@
+# Guest-side k3s server install for Fedora CoreOS (streamed over SSH to `bash -s`).
+# Per-node inputs come from the SSH command line: NODE_IP, K3S_EXEC, READY_NODES.
+set -euxo pipefail
+grep -q "CoreOS" /etc/os-release
+test -s /etc/mvc/airgap-ca.pem
+sudo setenforce 0 || true
+sudo mkdir -p /usr/local/bin /var/lib/rancher/k3s/agent/images
+CURL="curl --cacert /etc/mvc/airgap-ca.pem -fsSL"
+sudo $CURL "${airgap_http_base}/k3s/k3s" -o /usr/local/bin/k3s
+sudo chmod +x /usr/local/bin/k3s
+sudo $CURL "${airgap_http_base}/k3s/k3s-airgap-images-amd64.tar.zst" \
+  -o /var/lib/rancher/k3s/agent/images/k3s-airgap-images-amd64.tar.zst
+$CURL "${airgap_http_base}/k3s/k3s-install.sh" -o /tmp/k3s-install.sh
+
+set +x
+sudo env \
+  INSTALL_K3S_SKIP_DOWNLOAD=true \
+  INSTALL_K3S_SKIP_SELINUX_RPM=true \
+%{ if k3s_token != "" ~}
+  K3S_TOKEN="${k3s_token}" \
+%{ endif ~}
+  INSTALL_K3S_EXEC="server $K3S_EXEC --node-ip=$NODE_IP" \
+  sh /tmp/k3s-install.sh
+set -x
+
+# Wait (kubectl watch stream, bounded) until READY_NODES nodes report Ready.
+export READY_NODES
+timeout 300 bash -c '
+  exec 3< <(exec sudo /usr/local/bin/k3s kubectl get nodes --watch --no-headers)
+  pid=$!
+  trap "exec 3<&-; kill $pid 2>/dev/null || true" EXIT
+  awk '\''{ state[$1] = $2; n = 0; for (k in state) if (state[k] ~ /(^|,)Ready(,|$)/) n++; if (n >= ENVIRON["READY_NODES"] + 0) { ok = 1; exit } } END { exit !ok }'\'' <&3
+'
+sudo /usr/local/bin/k3s kubectl get nodes -o wide
+
+for img in ${join(" ", oci_images)}; do
+  $CURL "${airgap_http_base}/oci-images/$img" | sudo /usr/local/bin/k3s ctr images import -
+done

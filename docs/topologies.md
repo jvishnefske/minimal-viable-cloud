@@ -8,7 +8,7 @@ Minimal Viable Cloud is built for teams deploying on physical or virtual servers
 |---|---|---|---|---|
 | **1 server** | 1 server (k3s or MicroK8s) | 1 of 1 (SQLite or single etcd) | **None** (any host failure = total outage) | `os_variant`: `fedora-coreos`, `ubuntu-core`, `nixos` |
 | **2 servers** | 2 servers (embedded etcd) | **2 of 2** | **None for writes** (worse than 1 server!) | Not recommended; no dedicated overlay |
-| **3 servers** | 3 servers (embedded etcd) | 2 of 3 | **1 server failure** (full HA); 2 failures = read-only data plane | `os_variant = "fedora-coreos-ha"` + `manifests/overlays/fedora-coreos-ha` |
+| **3 servers** | 3 servers (embedded etcd) | 2 of 3 | **1 server failure** (full HA); 2 failures = read-only data plane | `os_variant = "fedora-coreos"`, `node_count = 3` + `manifests/overlays/fedora-coreos-ha` |
 | **N servers (4+)** | 3 (or 5) control-plane servers + `N - 3` workers | 2 of 3 (or 3 of 5) | 1 (or 2) control-plane losses + worker capacity loss | Gap — worker module & topology selector tracked in [roadmap.md](roadmap.md) |
 
 ---
@@ -73,7 +73,7 @@ flowchart TD
   reg["OCI Registry (10.20.0.1:5000)"] -. "Flux OCIRepository pull" .-> cluster
 ```
 
-MVC ships and tests this topology in [iac/terraform/modules/fedora_coreos_ha/main.tf](../iac/terraform/modules/fedora_coreos_ha/main.tf), [manifests/overlays/fedora-coreos-ha/kustomization.yaml](../manifests/overlays/fedora-coreos-ha/kustomization.yaml), and [tests/test_rolling_poweroff.py](../tests/test_rolling_poweroff.py):
+MVC ships and tests this topology in [iac/terraform/modules/fedora_coreos/main.tf](../iac/terraform/modules/fedora_coreos/main.tf) (`node_count = 3`), [manifests/overlays/fedora-coreos-ha/kustomization.yaml](../manifests/overlays/fedora-coreos-ha/kustomization.yaml), and [tests/test_rolling_poweroff.py](../tests/test_rolling_poweroff.py):
 
 - **Control plane:** 3 Fedora CoreOS nodes running `k3s server --cluster-init` (node 1) and `k3s server --server https://<node1>:6443` (nodes 2 & 3) with embedded etcd (`quorum = 2/3`).
 - **Workloads & Ingress:** `manifests/overlays/fedora-coreos-ha/` sets `replicas: 3` with hard pod anti-affinity (`kubernetes.io/hostname`) on `time-server`, `time-interval-server`, and `mvc-ingressgateway` (NodePort `30080` with `externalTrafficPolicy: Local`), plus `PodDisruptionBudget` (`minAvailable: 1`) and Istio retries + outlier detection ([ha-resilience.yaml](../manifests/overlays/fedora-coreos-ha/ha-resilience.yaml)).
@@ -106,7 +106,7 @@ flowchart TD
 
 - **Keep the etcd control plane odd and small (3 servers up to ~50 workers; 5 servers only for very large clusters):** Adding more etcd members *slows* write consensus without improving read throughput.
 - **Scale workload capacity with worker nodes (`k3s agent`):** Workers join the control plane over port `6443`, do not run etcd, and can be added/drained/replaced freely without affecting Raft quorum.
-- **Current IaC gap:** Today, `iac/terraform/modules/fedora_coreos_ha` joins every node in `var.ha_nodes` as a `k3s server`, and `manifests/overlays/fedora-coreos-ha` pins `replicas: 3` with hard host anti-affinity. Adding a dedicated worker module and a topology-selecting variable (`server_count` / `worker_count`) is tracked in [docs/roadmap.md](roadmap.md).
+- **Current IaC gap:** Today, `iac/terraform/modules/fedora_coreos` with `node_count = 3` joins every node in `var.ha_nodes` as a `k3s server`, and `manifests/overlays/fedora-coreos-ha` pins `replicas: 3` with hard host anti-affinity. Adding a dedicated worker module and a topology-selecting variable (`server_count` / `worker_count`) is tracked in [docs/roadmap.md](roadmap.md).
 
 ---
 
@@ -142,9 +142,9 @@ For **3+ servers**, place an external TCP load balancer (HAProxy, keepalived + E
 
 ## What Exists Today vs. Roadmap
 
-Today, you choose between single-node and 3-node HA via `var.os_variant` in [iac/terraform/variables.tf](../iac/terraform/variables.tf):
+Today, you choose between single-node and 3-node HA via `var.node_count` in [iac/terraform/variables.tf](../iac/terraform/variables.tf):
 
 - `fedora-coreos`, `ubuntu-core`, `nixos` → 1-server cluster + matching overlay under `manifests/overlays/<distro>`
-- `fedora-coreos-ha` + `var.ha_nodes` (3 nodes) → 3-server HA cluster + `manifests/overlays/fedora-coreos-ha`
+- `fedora-coreos` + `node_count = 3` + `var.ha_nodes` (3 nodes) → 3-server HA cluster + `manifests/overlays/fedora-coreos-ha`
 
 Decoupling a `servers` count (`1 | 2 | 3 | N`) from OS selection and adding worker-node pools is documented as an open item in [docs/roadmap.md](roadmap.md).

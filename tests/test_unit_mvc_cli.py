@@ -208,10 +208,13 @@ def test_init_topologies_1_2_3_n(
         assert any("NO etcd quorum" in w for w in cfg.warnings)
 
     tfvars = json.loads((target / "terraform.tfvars.example.json").read_text(encoding="utf-8"))
-    assert tfvars["os_variant"] == expected_variant
+    # Terraform has one fedora_coreos module; HA is node_count = 3 of it.
+    assert tfvars["os_variant"] == os_choice
     if expected_variant == "fedora-coreos-ha":
+        assert tfvars["node_count"] == 3
         assert len(tfvars["ha_nodes"]) == 3
     else:
+        assert "node_count" not in tfvars
         assert "ha_nodes" not in tfvars
 
     assert (target / "iac" / "terraform" / "main.tf").is_file()
