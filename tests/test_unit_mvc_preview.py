@@ -28,6 +28,7 @@ from minimal_viable_cloud.preview import (
     detect_workload_namespaces,
     ensure_preview_tools,
     load_preview_images,
+    parse_load_images,
     run_preview,
     validate_cluster_name,
     validate_wait_timeout,
@@ -132,6 +133,52 @@ def test_ensure_preview_tools_downloads_and_extracts_kubectl(tmp_path: Path, mon
     assert Path(tools["kubectl"]).is_file()
 
 
+def test_parse_load_images_splits_validates_and_dedupes() -> None:
+    assert parse_load_images(None) == []
+    assert parse_load_images(["a:1,b:2\n ghcr.io/o/c@sha256:abc", "a:1", ""]) == [
+        "a:1",
+        "b:2",
+        "ghcr.io/o/c@sha256:abc",
+    ]
+    for bad in ("--privileged", "a;rm", "$(id)"):
+        with pytest.raises(ValueError, match="Invalid image reference"):
+            parse_load_images([bad])
+
+
+def test_run_preview_load_image_failure_reports_step_and_deletes_cluster(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("minimal_viable_cloud.preview.gateway_api_crds", lambda: [])
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    for name in ("kind", "istioctl", "kubectl"):
+        p = tools_dir / name
+        p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        p.chmod(0o755)
+    manifest = tmp_path / "app.yaml"
+    manifest.write_text(
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: demo\n  labels:\n    istio.io/dataplane-mode: ambient\n",
+        encoding="utf-8",
+    )
+    cmds: list[list[str]] = []
+
+    def fake_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmds.append(cmd)
+        if cmd[1:3] == ["load", "docker-image"]:
+            return _proc(stderr='image: "demo/missing:preview" not present locally', returncode=1)
+        if "kustomize" in cmd:
+            return _proc("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: mvc\n")
+        return _proc("No validation issues found")
+
+    with pytest.raises(RuntimeError, match="kind load local image demo/missing:preview failed"):
+        run_preview(manifest, tools_dir=tools_dir, load_images=["demo/missing:preview"], runner=fake_runner)
+    assert any(c[1:3] == ["delete", "cluster"] for c in cmds)
+    assert not any("rendered-app.yaml" in c[-1] for c in cmds)
+
+    with pytest.raises(ValueError, match="Invalid image reference"):
+        run_preview(manifest, tools_dir=tools_dir, load_images=["--all"], runner=fake_runner)
+
+
 def test_run_preview_happy_path_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_crd = {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition", "metadata": {"name": "x"}}
     monkeypatch.setattr("minimal_viable_cloud.preview.gateway_api_crds", lambda: [fake_crd])
@@ -206,8 +253,20 @@ def test_run_preview_happy_path_and_cleanup(tmp_path: Path, monkeypatch: pytest.
             return _proc(json.dumps({"items": []}))
         return _proc("No validation issues found")
 
-    status = run_preview(manifest, tools_dir=tools_dir, include_observability=True, runner=fake_runner)
+    status = run_preview(
+        manifest,
+        tools_dir=tools_dir,
+        include_observability=True,
+        load_images=["demo/web:preview, demo/db:preview", "demo/web:preview"],
+        runner=fake_runner,
+    )
     assert status.ok is True
+    # Locally built images are loaded once each, after the cluster exists and before the manifests are applied.
+    loads = [i for i, c in enumerate(cmds) if c[1:3] == ["load", "docker-image"]]
+    assert [cmds[i][-1] for i in loads] == ["demo/web:preview", "demo/db:preview"]
+    assert all(cmds[i][3:5] == ["--name", "mvc-preview"] for i in loads)
+    assert next(i for i, c in enumerate(cmds) if "create" in c and "cluster" in c) < loads[0]
+    assert loads[-1] < next(i for i, c in enumerate(cmds) if c[1:2] == ["apply"] and "rendered-app.yaml" in c[-1])
     assert status.ingress is not None
     assert status.ingress.address == "172.18.0.2"
     assert any("delete" in c and "cluster" in c for c in cmds)
@@ -243,8 +302,19 @@ def test_cli_preview_json_markdown_and_error(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setattr("minimal_viable_cloud.cli.run_preview", lambda *_a, **_kw: ok_status)
 
     md_file = tmp_path / "preview.md"
-    res = RUNNER.invoke(app, ["preview", str(manifest), "--json", "--markdown-out", str(md_file)])
+    seen: dict[str, Any] = {}
+
+    def fake_preview(*_a: Any, **kw: Any) -> ClusterStatus:
+        seen.update(kw)
+        return ok_status
+
+    monkeypatch.setattr("minimal_viable_cloud.cli.run_preview", fake_preview)
+    res = RUNNER.invoke(
+        app,
+        ["preview", str(manifest), "--json", "--markdown-out", str(md_file), "--load-image", "demo/web:preview"],
+    )
     assert res.exit_code == 0, res.output
+    assert seen["load_images"] == ["demo/web:preview"]
     assert json.loads(res.output)["ok"] is True
     assert CLOUD_STATUS_MARKER in md_file.read_text(encoding="utf-8")
 

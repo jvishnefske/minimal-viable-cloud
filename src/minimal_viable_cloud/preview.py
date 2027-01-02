@@ -43,6 +43,7 @@ OBSERVABILITY_IMAGE_KEYS = ("prometheus", "grafana", "tempo")
 
 _CLUSTER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _DURATION_RE = re.compile(r"^\d+[smh]$")
+_IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$")
 _WORKLOAD_KINDS = frozenset({"Deployment", "StatefulSet", "Pod"})
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
@@ -140,6 +141,20 @@ def validate_wait_timeout(timeout: str) -> str:
     if not _DURATION_RE.match(cleaned):
         raise ValueError(f"Invalid wait timeout {timeout!r}: expected e.g. '180s' or '3m'")
     return cleaned
+
+
+def parse_load_images(values: list[str] | None) -> list[str]:
+    """Split repeatable / comma- or newline-separated image refs, validate them, and drop duplicates."""
+    refs: list[str] = []
+    for value in values or []:
+        for ref in re.split(r"[,\s]+", value):
+            if not ref:
+                continue
+            if not _IMAGE_REF_RE.match(ref):
+                raise ValueError(f"Invalid image reference {ref!r}: must match {_IMAGE_REF_RE.pattern}")
+            if ref not in refs:
+                refs.append(ref)
+    return refs
 
 
 def load_preview_images(lock_path: Path | None = None) -> dict[str, PreviewImagePin]:
@@ -348,6 +363,16 @@ def _pull_and_load_mirror_images(
             archive.unlink(missing_ok=True)
 
 
+def _load_local_images(refs: list[str], *, cluster_name: str, kind_bin: str, runner: CommandRunner) -> None:
+    """Copy images from the local Docker daemon (e.g. built earlier in the same CI job) into the kind node."""
+    for ref in refs:
+        _run_checked(
+            [kind_bin, "load", "docker-image", "--name", cluster_name, ref],
+            runner=runner,
+            step=f"kind load local image {ref}",
+        )
+
+
 def _install_istio_and_infra(
     *,
     istioctl_bin: str,
@@ -450,11 +475,13 @@ def run_preview(
     keep_cluster: bool = False,
     cluster_name: str = DEFAULT_CLUSTER_NAME,
     tools_dir: Path | None = None,
+    load_images: list[str] | None = None,
     runner: CommandRunner = subprocess.run,
 ) -> ClusterStatus:
     """Spin up an ephemeral kind+Istio cluster, deploy `manifests_path`, and collect Cloud Status."""
     validated_name = validate_cluster_name(cluster_name)
     validated_timeout = validate_wait_timeout(wait_timeout)
+    local_images = parse_load_images(load_images)
     pins = load_preview_images()
     kind_node_ref = pins["kind_node"].mirror_digest_ref
 
@@ -509,6 +536,7 @@ def run_preview(
                 include_observability=include_observability,
                 runner=runner,
             )
+            _load_local_images(local_images, cluster_name=validated_name, kind_bin=tools["kind"], runner=runner)
             _install_istio_and_infra(
                 istioctl_bin=tools["istioctl"],
                 kubectl_bin=tools["kubectl"],

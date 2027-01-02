@@ -583,6 +583,7 @@ def test_github_action_manifest_contract_and_no_script_injection() -> None:
         "include-observability",
         "wait-timeout",
         "keep-cluster",
+        "load-images",
         "cluster-name",
         "comment-title",
         "write-summary",
