@@ -46,6 +46,7 @@ Repository = "https://github.com/jvishnefske/minimal-viable-cloud"
 [tool.hatch.build.targets.wheel]
 only-include = [
     "src/minimal_viable_cloud",
+    "ci/manifests.lock",
     "iac/butane",
     "iac/cloud-init",
     "iac/gitops",
@@ -72,12 +73,14 @@ exclude = [
 
 [tool.hatch.build.targets.wheel.sources]
 "src" = ""
+"ci" = "minimal_viable_cloud/templates/ci"
 "iac" = "minimal_viable_cloud/templates/iac"
 "manifests" = "minimal_viable_cloud/templates/manifests"
 
 [tool.hatch.build.targets.sdist]
 include = [
     "/src",
+    "/ci/manifests.lock",
     "/iac",
     "/manifests",
     "/pyproject.toml",

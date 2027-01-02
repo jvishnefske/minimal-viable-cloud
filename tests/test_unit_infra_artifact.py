@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import shutil
 import subprocess
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import pytest
 import yaml
 
 from harness.config import IAC_DIR, MANIFESTS_DIR
-from minimal_viable_cloud import infra_artifact
+from minimal_viable_cloud import infra_artifact, upstream_manifests
 from minimal_viable_cloud.infra_artifact import (
     GATEWAY_API_ENV,
     INFRA_KUSTOMIZATIONS,
     INFRA_PATHS,
     gateway_api_crds,
+    gateway_api_pin,
     istioctl_generate_cmd,
     main,
     platform_for_os,
@@ -103,17 +107,19 @@ metadata:
 
 @pytest.fixture
 def fake_gateway_api(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
-    """Pin the Gateway API SHA-256 to FAKE_GATEWAY_API and stub the download; return fetched URLs."""
-    monkeypatch.setattr(infra_artifact, "GATEWAY_API_SHA256", hashlib.sha256(FAKE_GATEWAY_API).hexdigest())
+    """Pin the Gateway API lock entry to FAKE_GATEWAY_API and stub the download; return fetched URLs."""
+    fake_pin = replace(gateway_api_pin(), sha256=hashlib.sha256(FAKE_GATEWAY_API).hexdigest())
+    monkeypatch.setattr(infra_artifact, "gateway_api_pin", lambda lock=None: fake_pin)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.delenv(GATEWAY_API_ENV, raising=False)
+    monkeypatch.delenv(upstream_manifests.BUNDLE_DIR_ENV, raising=False)
     fetched: list[str] = []
 
-    def fetch(url: str) -> bytes:
+    def opener(url: str) -> AbstractContextManager[IO[bytes]]:
         fetched.append(url)
-        return FAKE_GATEWAY_API
+        return nullcontext(io.BytesIO(FAKE_GATEWAY_API))
 
-    monkeypatch.setattr(infra_artifact, "_download", fetch)
+    monkeypatch.setattr(upstream_manifests, "_https_open", opener)
     return fetched
 
 
@@ -167,16 +173,37 @@ def test_platform_per_os_and_generate_command() -> None:
 def test_gateway_api_crds_pinned_cached_and_overridable(
     fake_gateway_api: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    expected_url = gateway_api_pin().url
     crds = gateway_api_crds()
     assert _kinds(crds) == ["CustomResourceDefinition"]  # the ValidatingAdmissionPolicy is dropped
     assert gateway_api_crds() == crds
-    assert fake_gateway_api == [infra_artifact.GATEWAY_API_URL]  # the second call is served from the cache
+    assert fake_gateway_api == [expected_url]  # the second call is served from the cache
 
     tampered = tmp_path / "tampered.yaml"
     tampered.write_bytes(FAKE_GATEWAY_API + b"# extra\n")
     monkeypatch.setenv(GATEWAY_API_ENV, str(tampered))
-    with pytest.raises(ValueError, match="sha256"):
+    with pytest.raises(upstream_manifests.ChecksumMismatchError, match="sha256"):
         gateway_api_crds()
+
+    valid_override = tmp_path / "override.yaml"
+    valid_override.write_bytes(FAKE_GATEWAY_API)
+    monkeypatch.setenv(GATEWAY_API_ENV, str(valid_override))
+    assert gateway_api_crds() == crds
+    assert fake_gateway_api == [expected_url]
+
+
+def test_gateway_api_crds_reads_airgap_bundle_without_network(
+    fake_gateway_api: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = tmp_path / "airgap-bundle"
+    upstream = bundle / upstream_manifests.UPSTREAM_MANIFESTS_SUBDIR
+    upstream.mkdir(parents=True)
+    (upstream / gateway_api_pin().asset).write_bytes(FAKE_GATEWAY_API)
+    monkeypatch.setenv(upstream_manifests.BUNDLE_DIR_ENV, str(bundle))
+
+    crds = gateway_api_crds()
+    assert _kinds(crds) == ["CustomResourceDefinition"]
+    assert fake_gateway_api == []  # served from airgap-bundle/upstream-manifests/, zero network calls
 
 
 def test_render_writes_one_dir_per_kustomization(tmp_path: Path, fake_gateway_api: list[str]) -> None:
