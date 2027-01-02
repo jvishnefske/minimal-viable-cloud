@@ -55,7 +55,7 @@ inputs:
     required: false
     default: "false"
   wait-timeout:
-    description: "Max wait timeout per workload rollout during `preview` (e.g. `180s`)."
+    description: "Max wait timeout per workload rollout during `preview`, or for transient Flux Kustomization reconciliation/dependency retries during `status` (e.g. `180s`)."
     required: false
     default: "180s"
   keep-cluster:
@@ -156,6 +156,9 @@ runs:
         case "$MVC_CMD" in
           status)
             args=(status --json --namespace "$MVC_NAMESPACE" --flux-namespace "$MVC_FLUX_NAMESPACE" --title "$MVC_COMMENT_TITLE" --markdown-out "$md_file")
+            if [ -n "$MVC_WAIT_TIMEOUT" ]; then
+              args+=(--wait-timeout "$MVC_WAIT_TIMEOUT")
+            fi
             if [ -n "$MVC_KUBECONFIG" ]; then
               args+=(--kubeconfig "$MVC_KUBECONFIG")
             fi

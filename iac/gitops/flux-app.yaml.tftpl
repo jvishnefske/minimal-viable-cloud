@@ -4,7 +4,7 @@ metadata:
   name: mvc-app
   namespace: flux-system
 spec:
-  interval: 15s
+  interval: 1m
   url: oci://${oci_registry}/${oci_repo}
   insecure: true
   ref:
@@ -16,7 +16,8 @@ metadata:
   name: mvc-app
   namespace: flux-system
 spec:
-  interval: 15s
+  interval: 10m
+  retryInterval: 1m
   path: ./
   prune: true
   wait: true

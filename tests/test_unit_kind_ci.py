@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 import yaml
 
-from harness.config import APP_OCI_IMAGES, MANIFESTS_DIR
+from harness.config import APP_OCI_IMAGES, MANIFESTS_DIR, REPO_ROOT
 from harness.kind_ci import (
     MESH_APPS,
     assert_istio_version_synced,
@@ -233,3 +233,13 @@ def test_infra_workloads_opt_out_of_ambient_and_ha_outlier_detection_valid() -> 
             od = doc["spec"]["trafficPolicy"]["outlierDetection"]
             if "consecutiveLocalOriginFailures" in od:
                 assert od.get("splitExternalLocalOriginErrors") is True
+
+
+def test_kind_e2e_failure_diagnostics_capture_flux_events_and_controller_logs() -> None:
+    workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "kind-e2e.yml").read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["kind-e2e"]["steps"]
+    diag_step = next(s for s in steps if s.get("name") == "Collect cluster diagnostics on failure")
+    run_script = diag_step["run"]
+    assert "-n flux-system get events --sort-by=.lastTimestamp" in run_script
+    assert "-n flux-system logs deploy/kustomize-controller" in run_script
+    assert "-n flux-system logs deploy/source-controller" in run_script
