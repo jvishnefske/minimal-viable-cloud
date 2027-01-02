@@ -1,4 +1,4 @@
-"""Offline checks for the CloudNativePG example (operator + HA PostgreSQL cluster)."""
+"""Offline checks for the CloudNativePG example (upstream operator release + HA PostgreSQL cluster)."""
 
 from __future__ import annotations
 
@@ -11,11 +11,12 @@ import pytest
 import yaml
 
 from harness.config import MANIFESTS_DIR
+from harness.flux_examples import operator_manifest_docs
 
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.skipif(shutil.which("kubectl") is None, reason="kubectl required for kustomize"),
-    # operator/ renders the CNPG release manifest pinned in ci/manifests.lock.
+    # The CRD schemas come from the CNPG release manifest pinned in ci/manifests.lock.
     pytest.mark.usefixtures("pinned_upstream_manifests"),
 ]
 
@@ -50,16 +51,16 @@ def _unknown_fields(value: Any, schema: dict[str, Any], path: str = "spec") -> l
     return bad
 
 
-def test_operator_renders_pinned_release_with_crds_and_digest_pinned_image() -> None:
-    docs = _render(f"{EXAMPLE}/operator")
+def test_pinned_operator_release_has_the_crds_namespace_and_controller() -> None:
+    docs = list(operator_manifest_docs())
     crds = {d["spec"]["names"]["kind"] for d in _kind(docs, "CustomResourceDefinition")}
     assert {"Cluster", "Backup", "ScheduledBackup", "Pooler"} <= crds
     assert [n["metadata"]["name"] for n in _kind(docs, "Namespace")] == ["cnpg-system"]
     (deploy,) = _kind(docs, "Deployment")
     assert deploy["metadata"]["name"] == "cnpg-controller-manager"
+    # Flux pins this image by digest (tests/test_unit_cnpg_flux.py).
     image = deploy["spec"]["template"]["spec"]["containers"][0]["image"]
-    assert image.startswith("ghcr.io/cloudnative-pg/cloudnative-pg:1.31.0@sha256:")
-    assert DIGEST_REF.search(image)
+    assert image == "ghcr.io/cloudnative-pg/cloudnative-pg:1.31.0"
 
 
 def test_cluster_is_ha_with_generated_credentials_and_pinned_image() -> None:
@@ -81,7 +82,7 @@ def test_cluster_is_ha_with_generated_credentials_and_pinned_image() -> None:
 def test_cluster_spec_matches_operator_crd_schema() -> None:
     crd = next(
         d
-        for d in _kind(_render(f"{EXAMPLE}/operator"), "CustomResourceDefinition")
+        for d in _kind(list(operator_manifest_docs()), "CustomResourceDefinition")
         if d["spec"]["names"]["kind"] == "Cluster"
     )
     version = next(v for v in crd["spec"]["versions"] if v["name"] == "v1")

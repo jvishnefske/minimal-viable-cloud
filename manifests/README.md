@@ -13,8 +13,7 @@ Flux also installs Istio: the `mvc-infra` artifact carries `istio-crds/` and `is
 - `overlays/` — Target overlays layered onto `base/`:
   - `fedora-coreos/`, `ubuntu-core/`, `nixos/` — 1-server distro overlays (patch `OS_DISTRO`).
   - `fedora-coreos-ha/` — 3-server HA overlay (3 replicas, host anti-affinity, PDBs, Istio retries + outlier detection, and 3-replica `mvc-ingressgateway` on NodePort `30080`).
-- `examples/cnpg-postgres/` — Optional HA PostgreSQL example (CloudNativePG operator from its upstream release manifest, pinned by sha256 in `ci/manifests.lock` and fetched with `python -m harness.upstream_manifests fetch`; 3-instance cluster with operator-generated credentials, S3 `backup/` overlay, and PITR `restore/` bundle); see [docs/databases.md](../docs/databases.md) and [docs/backup-recovery.md](../docs/backup-recovery.md).
-- `examples/flux-oci-cnpg/` — Optional Flux objects that deploy the CNPG example as two cosign-verified OCI artifacts, database `dependsOn` operator; see [docs/flux-oci-examples.md](../docs/flux-oci-examples.md).
+- `examples/cnpg-postgres/` — Optional HA PostgreSQL example: `flux/` (Flux pulls the CloudNativePG operator's upstream release manifest as an OCI artifact pinned by digest in `ci/manifests.lock`, then the cosign-verified database artifact, `dependsOn` the operator), `cluster/` (3-instance cluster with operator-generated credentials), S3 `backup/` overlay, and PITR `restore/` bundle. No operator manifest is committed. See [docs/databases.md](../docs/databases.md), [docs/flux-oci-examples.md](../docs/flux-oci-examples.md) and [docs/backup-recovery.md](../docs/backup-recovery.md).
 - `edge/traefik/` — Optional public edge: Traefik with ACME (TLS-ALPN-01 + HTTP-01) forwarding to the Istio ingress gateway; see [docs/edge-traefik.md](../docs/edge-traefik.md).
 
 ## Validate Offline

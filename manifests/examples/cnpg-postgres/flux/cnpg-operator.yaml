@@ -1,0 +1,42 @@
+# Flux source + Kustomization for the CloudNativePG operator. Nothing of the operator is committed:
+# Flux pulls the unmodified upstream release manifest (cnpg-1.31.0.yaml: namespace `cnpg-system`,
+# CRDs, RBAC, webhooks, controller Deployment) as an OCI artifact pinned by digest.
+#
+# The artifact is built from the release asset pinned by sha256 in ci/manifests.lock with
+#   python -m harness.upstream_manifests mirror --registry <registry>
+# (`flux push artifact --reproducible`), which yields this same digest in any registry, so an
+# airgapped registry only needs `spec.url` changed. See docs/flux-oci-examples.md.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: cnpg-operator
+  namespace: flux-system
+spec:
+  interval: 10m
+  url: oci://ghcr.io/jvishnefske/mirror/cloudnative-pg/operator-manifests
+  ref:
+    # A digest names exact content: a moved tag or a changed upstream asset cannot reach the cluster.
+    digest: sha256:fc367d262d22195fa652e2ed8cbf7818798f527653e4011042be8d12f572f5d9
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: cnpg-operator
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 1m
+  timeout: 5m
+  path: ./
+  prune: true
+  # Ready only once the CRDs are Established and the controller (and its webhook) is rolled out,
+  # so the dependent `example-db` Kustomization never applies a `Cluster` before the CRD exists.
+  wait: true
+  sourceRef:
+    kind: OCIRepository
+    name: cnpg-operator
+  # The release manifest names the controller image by tag; run it by digest.
+  images:
+    - name: ghcr.io/cloudnative-pg/cloudnative-pg
+      newTag: 1.31.0
+      digest: sha256:6ed63fb1eabc68487e1abdc5ca70973ccb8caced885f887a8953f0260ca9293e

@@ -1,16 +1,25 @@
 # Pinned upstream Kubernetes manifests. They are NOT committed: `python -m harness.upstream_manifests
 # fetch` downloads each GitHub release asset (or copies it from the airgap bundle with --offline), refuses
-# it unless its sha256 matches, and only then writes it into `dir`, where a kustomization.yaml lists it.
-# CI runs the fetch before rendering manifests; scripts/prepare_airgap_bundle.py stores the verified
-# files in airgap-bundle/upstream-manifests/ for offline checkouts.
+# it unless its sha256 matches, and only then writes it into `dir` (gitignored). CI runs the fetch before
+# the manifest checks; scripts/prepare_airgap_bundle.py stores the verified files in
+# airgap-bundle/upstream-manifests/ for offline checkouts.
 #
-# Upgrade: change `tag` and `asset`, download the new asset, put its `sha256sum` here, and update the
-# file name, controller newTag and digest in the directory's kustomization.yaml.
+# `oci_repository` + `oci_digest` (optional, together): `python -m harness.upstream_manifests mirror
+# --registry <registry>` pushes the verified asset to <registry>/<oci_repository>:<tag> as a Flux OCI
+# artifact (`flux push artifact --reproducible`) and fails unless the pushed digest is `oci_digest`, the
+# digest a Flux OCIRepository pins. The digest depends on the asset bytes and name, `repo`, `tag`,
+# `sha256` and the flux CLI version (FLUX_VERSION in .github/workflows/kind-e2e.yml), not on the registry.
+#
+# Upgrade: change `tag` and `asset`, download the new asset and put its `sha256sum` here, run `mirror`
+# against any registry and put the digest it reports here and in the OCIRepository that pins it.
 
 [manifests.cnpg_operator]
 # CloudNativePG operator release manifest (namespace cnpg-system, CRDs, RBAC, webhooks, controller).
+# Pulled by manifests/examples/cnpg-postgres/flux/cnpg-operator.yaml.
 repo = "cloudnative-pg/cloudnative-pg"
 tag = "v1.31.0"
 asset = "cnpg-1.31.0.yaml"
 sha256 = "8c21ba315125dc9b32f7c7e91dd25afd417b13865d5d4b1fd924b3387a404520"
-dir = "manifests/examples/cnpg-postgres/operator"
+dir = "manifests/examples/cnpg-postgres/upstream"
+oci_repository = "mirror/cloudnative-pg/operator-manifests"
+oci_digest = "sha256:fc367d262d22195fa652e2ed8cbf7818798f527653e4011042be8d12f572f5d9"

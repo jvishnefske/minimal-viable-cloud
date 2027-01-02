@@ -338,5 +338,5 @@ fuzz/artifacts/
 
 # Pinned upstream manifests (ci/manifests.lock), fetched and sha256-verified by
 # `python -m harness.upstream_manifests fetch`; never committed.
-/manifests/examples/cnpg-postgres/operator/cnpg-*.yaml
+/manifests/examples/cnpg-postgres/upstream/
 /manifests/**/.*.part

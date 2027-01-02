@@ -1,10 +1,11 @@
-"""Offline tests for the signed, ordered Flux OCI CloudNativePG example (manifests/examples/flux-oci-cnpg)."""
+"""Offline tests for the Flux objects of the CloudNativePG example (manifests/examples/cnpg-postgres/flux)."""
 
 from __future__ import annotations
 
 import base64
 import shutil
 import subprocess
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -16,9 +17,12 @@ from harness.flux_examples import (
     COSIGN_SECRET,
     DEFAULT_REGISTRY,
     EXAMPLE_DIR,
+    OPERATOR,
     cosign_public_key_secret,
     find_condition,
     load_example_docs,
+    operator_manifest_docs,
+    operator_pin,
     render_flux_example,
     render_unsigned_probe,
     source_verification_state,
@@ -56,15 +60,59 @@ def test_kubectl_kustomize_renders_the_same_objects() -> None:
     )
 
 
-def test_every_source_requires_a_cosign_signature_from_the_key_secret() -> None:
+def test_every_source_is_pinned_by_digest_or_requires_a_cosign_signature() -> None:
     sources = _by_kind(load_example_docs(), "OCIRepository")
-    assert set(sources) == {"cnpg-operator", "example-db"}
+    assert set(sources) == {OPERATOR, "example-db"}
     for name, src in sources.items():
-        spec = src["spec"]
-        assert spec["verify"] == {"provider": "cosign", "secretRef": {"name": COSIGN_SECRET}}, name
-        assert spec["url"].startswith(f"oci://{DEFAULT_REGISTRY}/"), name
-        assert spec["ref"]["tag"], name
-        assert "insecure" not in spec, f"{name}: TLS must stay on by default"
+        assert src["spec"]["url"].startswith(f"oci://{DEFAULT_REGISTRY}/"), name
+        assert "insecure" not in src["spec"], f"{name}: TLS must stay on by default"
+    # The database artifact is published by the user: only revisions signed by the key are accepted.
+    db = sources["example-db"]["spec"]
+    assert db["verify"] == {"provider": "cosign", "secretRef": {"name": COSIGN_SECRET}}
+    assert db["ref"]["tag"]
+    # The operator is upstream content: exactly the artifact digest pinned in ci/manifests.lock.
+    pin = operator_pin()
+    operator = sources[OPERATOR]["spec"]
+    assert operator["ref"] == {"digest": pin.oci_digest}
+    assert operator["url"] == pin.oci_url(DEFAULT_REGISTRY)
+
+
+def test_operator_kustomization_runs_the_release_controller_image_by_digest(
+    pinned_upstream_manifests: list[Path], tmp_path: Path
+) -> None:
+    assert KUBECTL is not None, "kubectl comes from the nix dev shell"
+    pin = operator_pin()
+    assert pin.dest() in pinned_upstream_manifests
+    (image_pin,) = _by_kind(load_example_docs(), "Kustomization")[OPERATOR]["spec"]["images"]
+    # Release tag, asset name and controller image tag move together on upgrade.
+    assert pin.tag == f"v{image_pin['newTag']}"
+    assert pin.asset == f"cnpg-{image_pin['newTag']}.yaml"
+    (deploy,) = [d for d in operator_manifest_docs() if d["kind"] == "Deployment"]
+    assert deploy["metadata"]["name"] == "cnpg-controller-manager"
+    (container,) = deploy["spec"]["template"]["spec"]["containers"]
+    assert container["image"] == f"{image_pin['name']}:{image_pin['newTag']}", "the image pin must match upstream"
+
+    # kustomize-controller applies spec.images as a kustomize image transformer over the artifact.
+    (tmp_path / "operator.yaml").write_bytes(pin.dest().read_bytes())
+    kust = {"resources": ["operator.yaml"], "images": [image_pin]}
+    (tmp_path / "kustomization.yaml").write_text(yaml.safe_dump(kust), encoding="utf-8")
+    out = subprocess.run([KUBECTL, "kustomize", str(tmp_path)], capture_output=True, text=True, check=True).stdout
+    (rendered,) = [d for d in yaml.safe_load_all(out) if d and d["kind"] == "Deployment"]
+    image = rendered["spec"]["template"]["spec"]["containers"][0]["image"]
+    assert image == f"{image_pin['name']}:{image_pin['newTag']}@{image_pin['digest']}"
+    assert image_pin["digest"].startswith("sha256:") and len(image_pin["digest"]) == 71
+
+
+def test_operator_manifest_is_not_vendored() -> None:
+    cnpg = MANIFESTS_DIR / "examples" / "cnpg-postgres"
+    assert not (cnpg / "operator").exists(), "the operator comes from Flux, not from a committed kustomization"
+    assert not (MANIFESTS_DIR / "examples" / "flux-oci-cnpg").exists(), "one CNPG example: cnpg-postgres/flux"
+    assert sorted(p.name for p in cnpg.iterdir() if p.is_dir() and p != operator_pin().dest().parent) == [
+        "backup",
+        "cluster",
+        "flux",
+        "restore",
+    ]
 
 
 def test_operator_gates_database_through_depends_on_and_health() -> None:
@@ -89,12 +137,12 @@ def test_operator_gates_database_through_depends_on_and_health() -> None:
     # The database needs longer than the operator (volumes + 3 sequential instance bootstraps).
     assert db["timeout"] == "15m" and op["timeout"] == "5m"
     assert ks["example-db"]["spec"]["sourceRef"] == {"kind": "OCIRepository", "name": "example-db"}
+    assert ks[OPERATOR]["spec"]["sourceRef"] == {"kind": "OCIRepository", "name": OPERATOR}
 
 
 def test_artifacts_map_to_existing_kustomize_roots() -> None:
-    assert [name for name, _ in ARTIFACTS] == ["cnpg-operator", "example-db"]
-    cnpg = MANIFESTS_DIR / "examples" / "cnpg-postgres"
-    assert dict(ARTIFACTS) == {"cnpg-operator": cnpg / "operator", "example-db": cnpg / "cluster"}
+    # Only the database is rendered and pushed from this repository; the operator is mirrored upstream content.
+    assert dict(ARTIFACTS) == {"example-db": MANIFESTS_DIR / "examples" / "cnpg-postgres" / "cluster"}
     for _, path in ARTIFACTS:
         assert (path / "kustomization.yaml").is_file()
 
@@ -108,12 +156,14 @@ def test_render_rewrites_registry_tag_and_pull_secret_only() -> None:
         if d
     ]
     sources = _by_kind(docs, "OCIRepository")
-    assert sources["cnpg-operator"]["spec"]["url"] == "oci://ghcr.io/acme/mvc-example-cnpg-operator"
+    assert sources[OPERATOR]["spec"]["url"] == "oci://ghcr.io/acme/mirror/cloudnative-pg/operator-manifests"
+    assert sources[OPERATOR]["spec"]["ref"] == {"digest": operator_pin().oci_digest}, "a digest pin never follows a tag"
+    assert "verify" not in sources[OPERATOR]["spec"]
     assert sources["example-db"]["spec"]["url"] == "oci://ghcr.io/acme/mvc-example-db"
+    assert sources["example-db"]["spec"]["ref"] == {"tag": "abc123"}
+    assert sources["example-db"]["spec"]["verify"]["secretRef"] == {"name": COSIGN_SECRET}
     for src in sources.values():
-        assert src["spec"]["ref"] == {"tag": "abc123"}
         assert src["spec"]["secretRef"] == {"name": "ghcr-auth"}
-        assert src["spec"]["verify"]["secretRef"] == {"name": COSIGN_SECRET}
     # Kustomizations are untouched.
     assert _by_kind(docs, "Kustomization") == _by_kind(load_example_docs(), "Kustomization")
 
