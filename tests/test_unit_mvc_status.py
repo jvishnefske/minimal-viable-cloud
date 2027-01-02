@@ -155,10 +155,11 @@ def _pods_json(*, failing: bool = False) -> str:
             "namespace": "demo",
             "labels": {"app": "web"},
             "ownerReferences": [{"kind": "ReplicaSet", "name": "web-rs"}],
+            "annotations": {"ambient.istio.io/redirection": "enabled"},
         },
         "status": {
             "phase": "Pending" if failing else "Running",
-            "initContainerStatuses": [{"name": "istio-proxy", "ready": not failing}],
+            "initContainerStatuses": [{"name": "istio-init", "ready": True}],
             "containerStatuses": [
                 {
                     "name": "web",
@@ -254,7 +255,7 @@ def test_collect_cluster_status_nodeport_happy_path(tmp_path: Path) -> None:
     assert all(f.ready for f in status.flux)
     assert len(status.workloads) == 2
     assert status.workloads[0].name == "web"
-    assert status.workloads[0].istio_sidecar is True
+    assert status.workloads[0].istio_mesh == "ambient"
     assert status.mesh.mtls_mode == "STRICT"
     assert status.mesh.gateways == ["mvc/mvc-gateway"]
     assert len(status.mesh.virtual_services) == 1
@@ -513,7 +514,7 @@ def test_parse_helpers_and_markdown_rendering() -> None:
                 ready_replicas=1,
                 desired_replicas=1,
                 ready=True,
-                istio_sidecar=True,
+                istio_mesh="ambient",
             )
         ],
         mesh=MeshStatus(

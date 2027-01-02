@@ -3,7 +3,7 @@ kind: Namespace
 metadata:
   name: preview-smoke
   labels:
-    istio-injection: enabled
+    istio.io/dataplane-mode: ambient
 ---
 apiVersion: apps/v1
 kind: Deployment

@@ -8,7 +8,7 @@ Flux also installs Istio: the `mvc-infra` artifact carries `istio-crds/` and `is
 ## Layout
 
 - [istio-operator.yaml](istio-operator.yaml) — `IstioOperator` spec (pinned Istio `1.31.3`, JSON stdout access logs, Tempo OTel tracing provider, resource limits).
-- `infra/` — Platform Flux Kustomization (`mvc-infra`): `mvc` namespace (`istio-injection: enabled`), `STRICT` `PeerAuthentication`, mesh `Telemetry`, Tempo, Prometheus, and Grafana + provisioned `mvc-istio-mesh` dashboard, and the shared `mvc-ingressgateway` (a DaemonSet, one pod per node, NodePort `30080` / health `30021` with `externalTrafficPolicy: Local`) + `Gateway` `mvc-gateway`.
+- `infra/` — Platform Flux Kustomization (`mvc-infra`): `mvc` namespace (ambient: `istio.io/dataplane-mode: ambient` + namespace `waypoint`), `STRICT` `PeerAuthentication`, mesh `Telemetry`, Tempo, Prometheus, and Grafana + provisioned `mvc-istio-mesh` dashboard, and the shared `mvc-ingressgateway` (a DaemonSet, one pod per node, NodePort `30080` / health `30021` with `externalTrafficPolicy: Local`) + `Gateway` `mvc-gateway`.
 - `base/` — Shared application manifests (`time-server`, `time-interval-server`, `time-interval-client`) and Istio `DestinationRule` / `VirtualService` routing (`ISTIO_MUTUAL`).
 - `overlays/` — Target overlays layered onto `base/`:
   - `fedora-coreos/`, `ubuntu-core/`, `nixos/` — 1-server distro overlays (patch `OS_DISTRO`).

@@ -4,9 +4,13 @@ metadata:
   name: mvc-istio
   namespace: istio-system
 spec:
-  profile: minimal
-  # Pin the control-plane and proxy images; keep in step with the gateway image in
-  # manifests/overlays/fedora-coreos-ha/istio-gateway.yaml (tests/test_unit_manifests.py checks both).
+  # Ambient mesh, no sidecars: istio-cni + ztunnel (DaemonSets) give every pod in an
+  # `istio.io/dataplane-mode: ambient` namespace L4 mTLS; the `waypoint` Gateway in
+  # manifests/infra/waypoint.yaml adds L7 (routing, retries, request metrics, spans).
+  # The CNI platform (k3s/microk8s paths) is chosen at render time by infra_artifact.py.
+  profile: ambient
+  # Pin every Istio image (pilot, install-cni, ztunnel, and proxyv2 for gateway + waypoint);
+  # keep in step with ci/images.lock and manifests/infra/istio-gateway.yaml (unit tests check).
   hub: docker.io/istio
   tag: 1.31.3
   meshConfig:
@@ -22,6 +26,8 @@ spec:
           port: 4317
   values:
     global:
+      # The ambient profile defaults to -distroless tags; keep the plain tags the mirror pins.
+      variant: ""
       imagePullPolicy: IfNotPresent
       proxy:
         resources:

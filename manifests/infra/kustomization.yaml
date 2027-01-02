@@ -6,6 +6,7 @@ resources:
   - namespace.yaml
   - istio-mesh.yaml
   - istio-gateway.yaml
+  - waypoint.yaml
   - tempo.yaml
   - prometheus.yaml
   - grafana.yaml

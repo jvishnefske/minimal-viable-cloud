@@ -1,4 +1,4 @@
-"""OpenTelemetry trace verification (Connect RPC + per-hop Istio Envoy spans) and evidence screenshots."""
+"""OpenTelemetry trace verification (Connect RPC + per-hop Istio waypoint spans) and evidence screenshots."""
 
 from __future__ import annotations
 
@@ -22,17 +22,23 @@ from harness.waiting import wait_until, wait_with_process_stream
 
 log = logging.getLogger(__name__)
 
-ISTIO_RATE_PROMQL = 'sum(rate(istio_requests_total{reporter="destination",destination_workload=~"time-.*"}[1m]))'
+# Ambient: L7 request metrics come from the namespace waypoint (reporter="waypoint"); ztunnel
+# terminates mTLS and reports L4 connection metrics with connection_security_policy.
+ISTIO_RATE_PROMQL = 'sum(rate(istio_requests_total{reporter="waypoint",destination_workload=~"time-.*"}[1m]))'
+ISTIO_MTLS_PROMQL = (
+    'sum(istio_tcp_connections_opened_total{reporter="destination",app="ztunnel",'
+    'destination_workload=~"time-.*",connection_security_policy="mutual_tls"})'
+)
+WAYPOINT_SERVICE = "waypoint.mvc"
 _CLIENT_DEPLOYMENT = "deployment/time-interval-client"
 _GRAFANA_HEALTH_DESC = "Grafana /api/health"
 _PROM_METRICS_DESC = "Istio Prometheus metrics"
 
 DEFAULT_LOG_TARGETS: tuple[tuple[str, str], ...] = (
     ("deployment/time-server", "time-server"),
-    ("deployment/time-server", "istio-proxy"),
     ("deployment/time-interval-server", "time-interval-server"),
-    ("deployment/time-interval-server", "istio-proxy"),
     (_CLIENT_DEPLOYMENT, "time-interval-client"),
+    ("deployment/waypoint", "istio-proxy"),
 )
 
 
@@ -126,7 +132,13 @@ def extract_trace_details(trace_json: dict[str, Any]) -> TraceSummary:
 
 
 def trace_matches_istio_and_rpc(summary: TraceSummary, distro: str) -> bool:
-    """Verify full end-to-end Connect RPC spans AND per-hop Istio Envoy proxy spans."""
+    """Verify full end-to-end Connect RPC spans AND per-hop Istio waypoint spans.
+
+    Ambient shape: app pods have no Envoy, so each service hop yields ONE proxy span, emitted
+    by the namespace waypoint (service.name ``waypoint.mvc``) and named after the destination
+    Service, instead of a client- and a server-side sidecar span per hop. ztunnel is L4 and
+    emits no spans.
+    """
     expected_app_services = {
         f"time-interval-client-{distro}",
         f"time-interval-server-{distro}",
@@ -137,12 +149,8 @@ def trace_matches_istio_and_rpc(summary: TraceSummary, distro: str) -> bool:
         "interval.v1.TimeIntervalService/GetInterval",
         "time.v1.TimeService/GetTime",
     }
-    # Per-hop Istio Envoy sidecar verification: client -> interval-server AND interval-server -> time-server
-    expected_proxy_services = {
-        "time-interval-client.mvc",
-        "time-interval-server.mvc",
-        "time-server.mvc",
-    }
+    # Per-hop waypoint verification: client -> interval-server AND interval-server -> time-server
+    expected_proxy_services = {WAYPOINT_SERVICE}
     expected_hop_spans = {
         "time-interval-server.mvc.svc.cluster.local:8081/*",
         "time-server.mvc.svc.cluster.local:8080/*",
@@ -626,7 +634,7 @@ def collect_mvc_logs(
     targets: Sequence[tuple[str, str]] = DEFAULT_LOG_TARGETS,
     tail_lines: int = 40,
 ) -> list[tuple[str, str]]:
-    """Collect recent container logs from mvc workloads and their Istio Envoy sidecars via kubectl."""
+    """Collect recent container logs from mvc workloads and the Istio waypoint (Envoy) via kubectl."""
     sections: list[tuple[str, str]] = []
     for workload, container in targets:
         res = subprocess.run(
@@ -650,7 +658,7 @@ def render_logs_html(
     distro: str,
     trace_id: str | None = None,
 ) -> str:
-    """Render collected Kubernetes workload and Istio sidecar logs into a self-contained dark-mode HTML page."""
+    """Render collected Kubernetes workload and Istio waypoint logs into a self-contained dark-mode HTML page."""
     blocks: list[str] = []
     for title, text in sections:
         lines = text.splitlines() if text else []
@@ -677,7 +685,7 @@ def render_logs_html(
         ".meta{font-size:12px;color:#8b949e;}"
         "pre{margin:0;padding:12px;font-size:11.5px;line-height:1.45;white-space:pre-wrap;word-break:break-all;color:#c9d1d9;}"
         "</style></head><body>"
-        f"<h1 id='logs-ready'>MVC Workload &amp; Istio Sidecar Logs ({html.escape(distro)})</h1>"
+        f"<h1 id='logs-ready'>MVC Workload &amp; Istio Waypoint Logs ({html.escape(distro)})</h1>"
         f"<p class='sub'>Namespace: <code>mvc</code>{trace_badge}</p>" + "".join(blocks) + "</body></html>"
     )
 
@@ -689,13 +697,13 @@ def capture_logs_evidence_screenshot(
     trace_id: str | None = None,
     tail_lines: int = 40,
 ) -> Path:
-    """Collect time-server, time-interval-server, and Envoy sidecar logs and render them to a PNG screenshot."""
+    """Collect time-server, time-interval-server, client and waypoint logs and render them to a PNG screenshot."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     screenshot_path = OUTPUT_DIR / f"evidence-logs-{distro}.png"
 
     sections = collect_mvc_logs(k8s_env, tail_lines=tail_lines)
     non_empty = [title for title, body in sections if body and not body.startswith("[kubectl rc=")]
-    assert len(non_empty) >= 3, f"Expected live logs from mvc containers and sidecars; got sections={sections}"
+    assert len(non_empty) >= 3, f"Expected live logs from mvc containers and the waypoint; got sections={sections}"
 
     html_doc = render_logs_html(sections, distro=distro, trace_id=trace_id)
     chromium_bin = _find_chromium()

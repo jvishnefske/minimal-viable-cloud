@@ -14,7 +14,7 @@ checked on 2027-01-01. Re-check before relying on a level: projects move between
 | CoreDNS | Cluster DNS | Graduated |
 | etcd | k3s HA datastore | Graduated |
 | Istio | Service mesh, STRICT mTLS, ingress gateway | Graduated |
-| Envoy | Sidecar and gateway proxy | Graduated |
+| Envoy | Ingress gateway and ambient waypoint proxy | Graduated |
 | Flux | Gitless OCI GitOps (`mvc-infra` -> `mvc-app`) and the signed examples | Graduated |
 | Prometheus | Metrics | Graduated |
 | OpenTelemetry | Service tracing SDK and OTLP export | Graduated |

@@ -72,6 +72,16 @@ def _upstream_manifests() -> Any:
     return upstream_manifests
 
 
+def _infra_artifact() -> Any:
+    """The Istio renderer shared with Flux (src/ layout; this script also runs outside pytest)."""
+    src = str(REPO_ROOT / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    from minimal_viable_cloud import infra_artifact
+
+    return infra_artifact
+
+
 def _sha256_file(path: Path) -> str:
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
@@ -278,17 +288,20 @@ def extract_manifest_images(manifests_dir: Path, *, pinned_istio_tag: str | None
 
     istio_path = manifests_dir / "istio-install.yaml"
     if istio_path.is_file():
-        pilot_imgs = re.findall(r"image:\s*(docker\.io/istio/pilot:[^\s\"']+)", istio_path.read_text(encoding="utf-8"))
+        # Ambient: pilot (istiod), install-cni and ztunnel are rendered; proxyv2 (gateway and
+        # waypoint) only appears inside injection templates, so it is added by tag.
+        rendered = _infra_artifact().istio_images(istio_path.read_text(encoding="utf-8"))
         if pinned_istio_tag is not None:
-            if not pilot_imgs:
+            if "pilot" not in rendered:
                 raise RuntimeError("Could not detect istio/pilot image from istioctl manifest generate output")
-            stray = [img for img in pilot_imgs if img.split(":", 1)[1] != str(pinned_istio_tag)]
+            stray = sorted(f"{n}:{t}" for n, tags in rendered.items() for t in tags if t != str(pinned_istio_tag))
             if stray:
                 raise RuntimeError(
                     f"istioctl generated {stray}, but manifests/istio-operator.yaml pins tag {pinned_istio_tag}"
                 )
-        for pimg in pilot_imgs:
-            images |= {pimg, f"docker.io/istio/proxyv2:{pimg.split(':', 1)[1]}"}
+        for name, tags in rendered.items():
+            images |= {f"docker.io/istio/{name}:{tag}" for tag in tags}
+        images |= {f"docker.io/istio/proxyv2:{tag}" for tag in rendered.get("pilot", ())}
     return sorted(images)
 
 
@@ -297,7 +310,14 @@ def prepare_flux_and_istio_manifests(manifests_dir: Path) -> list[str]:
     cfg, _ = _harness()
     manifests_dir.mkdir(parents=True, exist_ok=True)
     istio_op = cfg.MANIFESTS_DIR / "istio-operator.yaml"
-    istio_ns = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: istio-system\n---\n"
+    infra = _infra_artifact()
+    pinned_tag = str(yaml.safe_load(istio_op.read_text(encoding="utf-8"))["spec"]["tag"])
+
+    def _istio_install(raw: str) -> str:
+        # USB k3s auto-deploy: one file with namespace + Istio and Gateway API CRDs, then istiod/CNI/ztunnel.
+        crds, rest = infra.split_istio_manifest(raw, pinned_tag=pinned_tag)
+        return yaml.safe_dump_all([*crds, *infra.gateway_api_crds(), *rest], sort_keys=False)
+
     exports = (
         (
             "flux-install.yaml",
@@ -310,14 +330,15 @@ def prepare_flux_and_istio_manifests(manifests_dir: Path) -> list[str]:
             ],
             lambda s: s.replace("imagePullPolicy: Always", "imagePullPolicy: IfNotPresent"),
         ),
-        ("istio-install.yaml", ["istioctl", "manifest", "generate", "-f", str(istio_op)], lambda s: istio_ns + s),
+        # istio-install.yaml feeds the USB image (NixOS k3s auto-deploy) and the image list;
+        # Proxmox guests get Istio from Flux (infra_artifact, per-OS platform) instead.
+        ("istio-install.yaml", infra.istioctl_generate_cmd("istioctl", istio_op, "k3s"), _istio_install),
     )
     for filename, cmd, transform in exports:
         raw = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
         (manifests_dir / filename).write_text(transform(raw), encoding="utf-8")
 
-    pinned_tag = yaml.safe_load(istio_op.read_text(encoding="utf-8"))["spec"]["tag"]
-    images = extract_manifest_images(manifests_dir, pinned_istio_tag=str(pinned_tag))
+    images = extract_manifest_images(manifests_dir, pinned_istio_tag=pinned_tag)
     log.info("Prepared Flux & Istio offline manifests; required images: %s", images)
     return images
 
