@@ -16,24 +16,25 @@ at render time (offline; the images are the pinned ones the airgap bundle mirror
 repository does not vendor the ~23k-line generated install. The istio-cni node agent writes
 into the distribution's CNI directories, so the Istio ``platform`` (k3s, microk8s, or the
 default for kind) is a render argument, not part of the operator file. The Gateway API CRDs
-are the upstream release file, fetched by URL under a SHA-256 pin and cached.
+are pinned by SHA-256 in ``ci/manifests.lock`` (``manifests.gateway_api``) and fetched/verified
+through :mod:`minimal_viable_cloud.upstream_manifests`.
 
 Usage: ``python -m minimal_viable_cloud.infra_artifact MANIFESTS_DIR OUT_DIR [--platform k3s|microk8s]``
 """
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import subprocess
 import sys
-import urllib.request
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from minimal_viable_cloud.upstream_manifests import ManifestPin, Opener, load_manifest_lock, resolve_manifest
 
 # Reconcile order; each Kustomization dependsOn the previous one.
 INFRA_KUSTOMIZATIONS: tuple[str, ...] = ("mvc-istio-crds", "mvc-istiod", "mvc-infra")
@@ -50,13 +51,8 @@ _PLATFORM_BY_OS: dict[str, str] = {
     "ubuntu-core": "microk8s",
 }
 
-# Gateway API standard channel at the version Istio 1.31 is built and tested against
-# (istio.io/latest/docs/releases/supported-releases). Bump together with the Istio pin.
-GATEWAY_API_VERSION = "v1.6.0"
-GATEWAY_API_URL = (
-    f"https://github.com/kubernetes-sigs/gateway-api/releases/download/{GATEWAY_API_VERSION}/standard-install.yaml"
-)
-GATEWAY_API_SHA256 = "a557172e8348f758479e9ee4000bbbb4b4aa48302a6b73461823ea5349bad56d"
+# Lock key in ci/manifests.lock (bumped together with the Istio pin in manifests/istio-operator.yaml).
+GATEWAY_API_MANIFEST_KEY = "gateway_api"
 # Path to a local copy of the release file (same SHA-256) for rendering without network access.
 GATEWAY_API_ENV = "MVC_GATEWAY_API_CRDS"
 
@@ -69,7 +65,6 @@ _ISTIO_IMAGE_RE = re.compile(r"image:\s*[\"']?docker\.io/istio/([a-z0-9-]+):([^\
 AMBIENT_ISTIO_IMAGES: frozenset[str] = frozenset({"pilot", "install-cni", "ztunnel"})
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
-Fetcher = Callable[[str], bytes]
 
 
 def platform_for_os(os_name: str) -> str:
@@ -116,34 +111,35 @@ def split_istio_manifest(
     return [namespace, *crds], rest
 
 
-def _download(url: str) -> bytes:
-    with urllib.request.urlopen(url, timeout=60) as resp:  # noqa: S310 - fixed https URL, SHA-256 checked
-        return bytes(resp.read())
+def gateway_api_pin(lock: Path | None = None) -> ManifestPin:
+    """Return the Gateway API release pin from ``ci/manifests.lock``."""
+    return load_manifest_lock(lock)[GATEWAY_API_MANIFEST_KEY]
 
 
-def _default_cache_dir() -> Path:
-    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "mvc"
+def gateway_api_crds(
+    *,
+    cache_dir: Path | None = None,
+    source_dir: Path | None = None,
+    opener: Opener | None = None,
+    lock: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return the pinned Gateway API standard CRDs from ``ci/manifests.lock``.
 
-
-def gateway_api_crds(*, fetch: Fetcher | None = None, cache_dir: Path | None = None) -> list[dict[str, Any]]:
-    """Return the pinned Gateway API standard CRDs from ``$MVC_GATEWAY_API_CRDS``, the cache, or a download.
-
-    Every source is SHA-256 checked. Only the CRDs are kept: the release's
-    ValidatingAdmissionPolicy guards CRD upgrades and Istio does not need it.
+    Resolves from ``$MVC_GATEWAY_API_CRDS``, the verified cache, ``$MVC_BUNDLE_DIR/upstream-manifests``
+    (or ``source_dir``), or an HTTPS download. Every source is SHA-256 checked against the lock.
+    Only the CRDs are kept: the release's ValidatingAdmissionPolicy guards CRD upgrades and Istio
+    does not need it.
     """
     override = os.environ.get(GATEWAY_API_ENV)
-    cached = (cache_dir or _default_cache_dir()) / f"gateway-api-{GATEWAY_API_VERSION}-standard-install.yaml"
-    source = Path(override) if override else cached
-    data = source.read_bytes() if source.is_file() else (fetch or _download)(GATEWAY_API_URL)
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != GATEWAY_API_SHA256:
-        raise ValueError(f"Gateway API {GATEWAY_API_VERSION} sha256 {digest} != pinned {GATEWAY_API_SHA256}")
-    if not source.is_file():
-        cached.parent.mkdir(parents=True, exist_ok=True)
-        partial = cached.with_suffix(".partial")
-        partial.write_bytes(data)
-        partial.replace(cached)
-    docs = yaml.safe_load_all(data.decode("utf-8"))
+    pin = gateway_api_pin(lock)
+    path = resolve_manifest(
+        pin,
+        override_path=Path(override) if override else None,
+        cache_dir=cache_dir,
+        source_dir=source_dir,
+        opener=opener,
+    )
+    docs = yaml.safe_load_all(path.read_text(encoding="utf-8"))
     return [d for d in docs if isinstance(d, dict) and d.get("kind") == "CustomResourceDefinition"]
 
 
@@ -169,7 +165,8 @@ def render_infra_artifact(
     kubectl: str = "kubectl",
     runner: Runner = subprocess.run,
     env: dict[str, str] | None = None,
-    fetch: Fetcher | None = None,
+    opener: Opener | None = None,
+    source_dir: Path | None = None,
 ) -> Path:
     """Write istio-crds/, istiod/ and platform/ (each an all.yaml) under `out_dir`; return `out_dir`."""
     operator = manifests_dir / "istio-operator.yaml"
@@ -181,7 +178,10 @@ def render_infra_artifact(
     crds, istiod = split_istio_manifest(
         _out(istioctl_generate_cmd(istioctl, operator, platform)), pinned_tag=pinned_tag
     )
-    _write_docs(out_dir / INFRA_PATHS["mvc-istio-crds"] / "all.yaml", [*crds, *gateway_api_crds(fetch=fetch)])
+    _write_docs(
+        out_dir / INFRA_PATHS["mvc-istio-crds"] / "all.yaml",
+        [*crds, *gateway_api_crds(opener=opener, source_dir=source_dir)],
+    )
     _write_docs(out_dir / INFRA_PATHS["mvc-istiod"] / "all.yaml", istiod)
     platform_yaml = out_dir / INFRA_PATHS["mvc-infra"] / "all.yaml"
     platform_yaml.parent.mkdir(parents=True, exist_ok=True)

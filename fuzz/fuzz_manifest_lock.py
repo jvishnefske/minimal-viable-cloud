@@ -1,8 +1,9 @@
-"""Fuzz the pinned upstream manifests lock parser (harness/upstream_manifests.py) with arbitrary text.
+"""Fuzz the pinned upstream manifests lock parser (minimal_viable_cloud.upstream_manifests) with arbitrary text.
 
 Security invariant: any lock that loads yields HTTPS GitHub release URLs for the pinned repository
-and tag, a lowercase sha256, and destinations that stay under the checkout's manifests/ directory,
-so a crafted ci/manifests.lock can neither point the download elsewhere nor write outside manifests/.
+and tag, a lowercase sha256, a flat cache filename ending in the asset, and (when ``dir`` is set)
+destinations that stay under the checkout's manifests/ directory, so a crafted ci/manifests.lock
+can neither point the download elsewhere nor write outside manifests/ or the cache dir.
 """
 
 from __future__ import annotations
@@ -14,11 +15,16 @@ from pathlib import Path
 
 import atheris
 
+_SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
 with atheris.instrument_imports():
-    from harness.upstream_manifests import loads_manifest_lock
+    from minimal_viable_cloud.upstream_manifests import loads_manifest_lock
 
 ROOT = Path("/nonexistent/checkout")
 MANIFESTS = os.path.join(str(ROOT), "manifests")
+CACHE = Path("/nonexistent/cache")
 HEX = frozenset("0123456789abcdef")
 
 
@@ -39,11 +45,22 @@ def test_one_input(data: bytes) -> None:
             raise AssertionError(f"{pin} URL does not name its repo and tag: {pin.url}")
         if len(pin.sha256) != 64 or not set(pin.sha256) <= HEX:
             raise AssertionError(f"{pin} accepted a malformed sha256")
-        dest = os.path.normpath(str(pin.dest(ROOT)))
-        if os.path.commonpath([MANIFESTS, dest]) != MANIFESTS or dest == MANIFESTS:
-            raise AssertionError(f"{pin} writes outside manifests/: {dest}")
-        if os.path.basename(dest) != pin.asset:
-            raise AssertionError(f"{pin} destination does not end in its asset name: {dest}")
+        cache_dest = os.path.normpath(str(pin.cache_path(CACHE)))
+        if os.path.dirname(cache_dest) != str(CACHE) or not os.path.basename(cache_dest).endswith(pin.asset):
+            raise AssertionError(f"{pin} cache_path escapes cache dir: {cache_dest}")
+        if pin.directory is not None:
+            dest = os.path.normpath(str(pin.dest(ROOT)))
+            if os.path.commonpath([MANIFESTS, dest]) != MANIFESTS or dest == MANIFESTS:
+                raise AssertionError(f"{pin} writes outside manifests/: {dest}")
+            if os.path.basename(dest) != pin.asset:
+                raise AssertionError(f"{pin} destination does not end in its asset name: {dest}")
+        else:
+            try:
+                pin.dest(ROOT)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"{pin} without dir should reject dest()")
 
 
 def main() -> None:

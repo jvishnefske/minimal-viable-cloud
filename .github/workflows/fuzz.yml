@@ -65,7 +65,7 @@ jobs:
           fi
           mkdir -p ".fuzz-corpus/$TARGET" fuzz/artifacts
           cp --update=none "fuzz/corpus/$TARGET"/* ".fuzz-corpus/$TARGET/"
-          PYTHONPATH=. python "fuzz/fuzz_${TARGET}.py" ".fuzz-corpus/$TARGET" \
+          PYTHONPATH=.:src python "fuzz/fuzz_${TARGET}.py" ".fuzz-corpus/$TARGET" \
             -max_total_time="$seconds" -rss_limit_mb=2048 -artifact_prefix=fuzz/artifacts/
 
       - name: Upload crash inputs
