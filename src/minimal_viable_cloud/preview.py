@@ -424,7 +424,7 @@ def _install_istio_and_infra(
                     step=f"apply {filename}",
                 )
         _run_checked(
-            [kubectl_bin, "-n", "mvc", "rollout", "status", "deployment/mvc-ingressgateway", "--timeout=180s"],
+            [kubectl_bin, "-n", "mvc", "rollout", "status", "daemonset/mvc-ingressgateway", "--timeout=180s"],
             runner=runner,
             step="wait for mvc-ingressgateway",
         )
@@ -440,7 +440,7 @@ def _wait_for_namespace_rollouts(
     """Best-effort rollout wait so pods reach Ready or surface real failure reasons."""
     for ns in namespaces:
         res = runner(
-            [kubectl_bin, "-n", ns, "get", "deployments,statefulsets", "-o", "json"],
+            [kubectl_bin, "-n", ns, "get", "deployments,statefulsets,daemonsets", "-o", "json"],
             capture_output=True,
             text=True,
             check=False,

@@ -1,5 +1,5 @@
 # App-specific ingress routing for the HA time-interval service.
-# The shared `mvc-ingressgateway` Deployment/Service and `mvc-gateway` Gateway live in `manifests/infra/`.
+# The shared `mvc-ingressgateway` DaemonSet/Service and `mvc-gateway` Gateway live in `manifests/infra/`.
 apiVersion: networking.istio.io/v1
 kind: VirtualService
 metadata:

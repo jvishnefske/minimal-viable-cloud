@@ -234,7 +234,7 @@ def test_run_preview_happy_path_and_cleanup(tmp_path: Path, monkeypatch: pytest.
             )
         if "ocirepository,kustomization" in cmd:
             return _proc(stderr="the server doesn't have a resource type", returncode=1)
-        if "deployments,statefulsets" in cmd:
+        if "deployments,statefulsets,daemonsets" in cmd:
             return _proc(
                 json.dumps(
                     {

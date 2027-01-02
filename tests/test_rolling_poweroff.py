@@ -68,6 +68,45 @@ def _wait_k8s_nodes_ready(k8s_env: dict[str, str], expected_count: int, timeout_
     log.info("All %d/%d Kubernetes nodes Ready: %s", len(ready_map), expected_count, ready_map)
 
 
+_CLUSTER_DIAG_CMDS: tuple[list[str], ...] = (
+    ["kubectl", "get", "nodes", "-o", "wide"],
+    ["kubectl", "-n", "flux-system", "get", "kustomization", "-o", "yaml"],
+    ["kubectl", "-n", "mvc", "get", "pods", "-o", "wide"],
+    ["kubectl", "-n", "mvc", "get", "events", "--sort-by=.lastTimestamp"],
+    ["kubectl", "-n", "istio-system", "get", "pods", "-o", "wide"],
+)
+
+_INGRESS_DIAG_CMDS: tuple[list[str], ...] = (
+    ["kubectl", "-n", "mvc", "get", "daemonset,deployment,svc", "-o", "wide"],
+    ["kubectl", "-n", "mvc", "get", "endpointslices", "-o", "yaml"],
+    ["kubectl", "-n", "mvc", "describe", "pods", "-l", "istio=ingressgateway"],
+)
+
+
+def _log_cluster_diag(k8s_env: dict[str, str], cmds: tuple[list[str], ...] = _CLUSTER_DIAG_CMDS) -> None:
+    for diag_cmd in cmds:
+        try:
+            out = _run(diag_cmd, env=k8s_env, timeout=30)
+            log.error("DIAG (%s):\n%s", " ".join(diag_cmd), out[-3000:])
+        except Exception as diag_exc:
+            log.error("DIAG (%s) failed: %s", " ".join(diag_cmd), diag_exc)
+
+
+def _log_ingress_diag(pve: ProxmoxHarness, k8s_env: dict[str, str], node_ips: list[str]) -> None:
+    """Why a node fails the LB health check: gateway placement, endpoints, and each node's :30021 from PVE."""
+    _log_cluster_diag(k8s_env, _CLUSTER_DIAG_CMDS + _INGRESS_DIAG_CMDS)
+    probes = " ; ".join(
+        f"echo {ip} $(curl -s -m 3 -o /dev/null -w '%{{http_code}}' http://{ip}:30021/healthz/ready)" for ip in node_ips
+    )
+    try:
+        res = pve.pve_ssh(
+            f"{probes} ; curl -s -m 3 http://{PVE_BRIDGE_IP}:{PVE_HA_LB_PORT}/_lb/status", check=False, timeout=60
+        )
+        log.error("DIAG (node :30021 probes + LB status from PVE):\n%s%s", res.stdout[-3000:], res.stderr[-1000:])
+    except Exception as diag_exc:
+        log.error("DIAG (node :30021 probes) failed: %s", diag_exc)
+
+
 def _wait_lb_backend_states(
     lb_port: int,
     expected_healthy: set[str],
@@ -173,24 +212,17 @@ def test_rolling_host_poweroff_procedure(
         try:
             deploy_gitops(proxmox_harness, k8s_env, tmp_path, "fedora-coreos-ha", "fedora-coreos-ha", app_timeout_s=390)
         except RuntimeError:
-            for diag_cmd in (
-                ["kubectl", "get", "nodes", "-o", "wide"],
-                ["kubectl", "-n", "flux-system", "get", "kustomization", "-o", "yaml"],
-                ["kubectl", "-n", "mvc", "get", "pods", "-o", "wide"],
-                ["kubectl", "-n", "mvc", "get", "events", "--sort-by=.lastTimestamp"],
-                ["kubectl", "-n", "istio-system", "get", "pods", "-o", "wide"],
-            ):
-                try:
-                    out = _run(diag_cmd, env=k8s_env, timeout=30)
-                    log.error("DIAG (%s):\n%s", " ".join(diag_cmd), out[-3000:])
-                except Exception as diag_exc:
-                    log.error("DIAG (%s) failed: %s", " ".join(diag_cmd), diag_exc)
+            _log_cluster_diag(k8s_env)
             raise
 
         # Start active-health-checking Load Balancer on Proxmox fronting all 3 Istio IngressGateways
         proxmox_harness.start_ha_load_balancer(all_ips, app_port=30080, health_port=30021, lb_port=PVE_HA_LB_PORT)
         local_lb_port, lb_fwd = proxmox_harness.start_port_forward(PVE_BRIDGE_IP, PVE_HA_LB_PORT)
-        _wait_lb_backend_states(local_lb_port, set(all_ips), set(), timeout_s=90)
+        try:
+            _wait_lb_backend_states(local_lb_port, set(all_ips), set(), timeout_s=90)
+        except Exception:
+            _log_ingress_diag(proxmox_harness, k8s_env, all_ips)
+            raise
 
         # =========================================================================
         # STEP 1: Establish Baseline Load and Health Metrics (rolling.md Step 1)
@@ -210,6 +242,14 @@ def test_rolling_host_poweroff_procedure(
         assert step1_stats["total"] >= 20, f"Expected continuous baseline traffic: {step1_stats}"
         assert step1_stats["error_rate"] < 0.05, f"Baseline error rate too high: {step1_stats}"
         assert len(step1_stats["backends"]) == 3, f"Expected all 3 hosts serving in baseline: {step1_stats}"
+        # Pod placement before the power-offs: which node-local dependencies each step takes away.
+        for placement_cmd in (
+            ["kubectl", "get", "pods", "-A", "-o", "wide", "--no-headers"],
+            ["kubectl", "get", "endpointslices", "-A", "-o", "wide"],
+        ):
+            log.info(
+                "Baseline placement (%s):\n%s", " ".join(placement_cmd), _run(placement_cmd, env=k8s_env, timeout=30)
+            )
 
         # =========================================================================
         # STEP 2: Power Off Host 1 Under Active Load (rolling.md Step 2)
