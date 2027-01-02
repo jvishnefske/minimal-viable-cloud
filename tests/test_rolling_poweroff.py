@@ -242,6 +242,14 @@ def test_rolling_host_poweroff_procedure(
         assert step1_stats["total"] >= 20, f"Expected continuous baseline traffic: {step1_stats}"
         assert step1_stats["error_rate"] < 0.05, f"Baseline error rate too high: {step1_stats}"
         assert len(step1_stats["backends"]) == 3, f"Expected all 3 hosts serving in baseline: {step1_stats}"
+        # Pod placement before the power-offs: which node-local dependencies each step takes away.
+        for placement_cmd in (
+            ["kubectl", "get", "pods", "-A", "-o", "wide", "--no-headers"],
+            ["kubectl", "get", "endpointslices", "-A", "-o", "wide"],
+        ):
+            log.info(
+                "Baseline placement (%s):\n%s", " ".join(placement_cmd), _run(placement_cmd, env=k8s_env, timeout=30)
+            )
 
         # =========================================================================
         # STEP 2: Power Off Host 1 Under Active Load (rolling.md Step 2)

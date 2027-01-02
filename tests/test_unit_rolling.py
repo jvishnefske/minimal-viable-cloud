@@ -211,6 +211,7 @@ def test_build_and_save_rolling_audit(tmp_path: Path) -> None:
     assert stats["errors"] == 2
     assert stats["error_types"] == {"http_502": 1, "io_timeout": 1}
     assert stats["error_burst_duration_s"] == 1.5
+    assert stats["error_examples"] == ["1x -: bad gateway", "1x -: Read timed out"]
 
     audit = build_rolling_audit(samples, events)
     assert set(audit["phases"].keys()) == {"step1_baseline", "step2_host1_off"}

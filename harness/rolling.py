@@ -478,6 +478,11 @@ def summarize_samples(samples: list[RequestSample]) -> dict[str, Any]:
             "p99": round(percentile(latencies, 99), 2),
         },
         "error_burst_duration_s": round(error_burst_s, 3),
+        # Which LB backend returned each error and what it said (e.g. Envoy vs LB 503), top 5.
+        "error_examples": [
+            f"{n}x {backend or '-'}: {err}"
+            for (backend, err), n in Counter((s.backend, (s.error or "")[:100]) for s in err_samples).most_common(5)
+        ],
     }
 
 
