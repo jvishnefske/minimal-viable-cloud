@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from harness.config import MANIFESTS_DIR, REPO_ROOT
+from harness.flux_examples import operator_manifest_docs
 
 # Resolved at import: other tests prepend fake binaries to PATH.
 KUBECTL = shutil.which("kubectl")
@@ -42,7 +43,7 @@ def _kind(docs: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
 def _crd_spec_schema(kind: str) -> dict[str, Any]:
     crd = next(
         d
-        for d in _kind(_render(f"{EXAMPLE}/operator"), "CustomResourceDefinition")
+        for d in _kind(list(operator_manifest_docs()), "CustomResourceDefinition")
         if d["spec"]["names"]["kind"] == kind
     )
     version = next(v for v in crd["spec"]["versions"] if v["name"] == "v1")

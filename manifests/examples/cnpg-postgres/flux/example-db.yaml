@@ -10,6 +10,8 @@ spec:
   url: oci://ghcr.io/jvishnefske/mvc-example-db
   ref:
     tag: "v1"
+  # Reject any artifact revision that is not signed by a key in this Secret. Key-based cosign
+  # verification runs offline in source-controller (no Rekor / Fulcio), so it also works airgapped.
   verify:
     provider: cosign
     secretRef:

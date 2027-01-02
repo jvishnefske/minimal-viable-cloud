@@ -44,6 +44,18 @@ def test_one_input(data: bytes) -> None:
             raise AssertionError(f"{pin} writes outside manifests/: {dest}")
         if os.path.basename(dest) != pin.asset:
             raise AssertionError(f"{pin} destination does not end in its asset name: {dest}")
+        if bool(pin.oci_repository) != bool(pin.oci_digest):
+            raise AssertionError(f"{pin} has only one of oci_repository / oci_digest")
+        if pin.oci_repository:
+            # The mirror target stays one repository below the registry the operator names.
+            target = urllib.parse.urlsplit(f"{pin.oci_url('registry.example:5000/owner')}:{pin.tag}")
+            if target.scheme != "oci" or target.netloc != "registry.example:5000" or target.query or target.fragment:
+                raise AssertionError(f"{pin} mirrors outside the given registry: {target.geturl()}")
+            parts = target.path.split("/")
+            if parts[:2] != ["", "owner"] or ".." in parts or "" in parts[1:] or "@" in target.path:
+                raise AssertionError(f"{pin} builds an unexpected mirror path: {target.path}")
+            if len(pin.oci_digest) != 71 or not set(pin.oci_digest[7:]) <= HEX:
+                raise AssertionError(f"{pin} accepted a malformed oci_digest")
 
 
 def main() -> None:

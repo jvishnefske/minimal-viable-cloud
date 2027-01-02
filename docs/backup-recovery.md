@@ -119,7 +119,7 @@ kubectl cnpg backup example-pg -n example-db
 
 To recover after total PVC loss — or to rewind to the exact second before an accidental `DROP TABLE` / bad migration:
 
-1. Ensure the CNPG operator is running and Secret `example-pg-backup-s3` exists in `example-db` with read access to the bucket. To deploy the operator, fetch its pinned release manifest with `python -m harness.upstream_manifests fetch` (from GitHub, or from the airgap bundle with `--offline`), then `kubectl apply --server-side -k manifests/examples/cnpg-postgres/operator` (see [databases.md](databases.md#deploy)).
+1. Ensure the CNPG operator is running and Secret `example-pg-backup-s3` exists in `example-db` with read access to the bucket. To deploy the operator with Flux, apply [flux/cnpg-operator.yaml](../manifests/examples/cnpg-postgres/flux/cnpg-operator.yaml) (release manifest pulled by digest). Without Flux, fetch the pinned release manifest with `python -m harness.upstream_manifests fetch` (from GitHub, or from the airgap bundle with `--offline`), then `kubectl apply --server-side -f manifests/examples/cnpg-postgres/upstream/cnpg-1.31.0.yaml` (see [databases.md](databases.md#deploy)).
 2. For **latest state**, apply `restore/` directly. For **PITR**, uncomment `spec.bootstrap.recovery.recoveryTarget.targetTime` in [cluster-restore.yaml](../manifests/examples/cnpg-postgres/restore/cluster-restore.yaml) (UTC timestamp, `exclusive: true`).
 3. Apply and wait for the restored cluster + verification Job:
 

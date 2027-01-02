@@ -1,11 +1,14 @@
-"""Kind e2e: signed Flux OCI artifacts with operator -> database ordering (CloudNativePG).
+"""Kind e2e: Flux pulls the CloudNativePG operator by digest, then a signed database artifact.
 
-Pushes the CloudNativePG operator and database example as two Flux OCI artifacts to GHCR, signs
-them with a throwaway cosign key (offline: no Rekor/Fulcio), and applies the Flux objects from
-manifests/examples/flux-oci-cnpg. Asserts that source-controller verified both signatures, that
-the database Kustomization became Ready only through its dependency on the operator, that the
-CNPG Cluster runs 3 ready instances and the smoke Job connected with the generated credentials,
-and that an unsigned revision under the same verification policy is rejected.
+Applies the Flux objects from manifests/examples/cnpg-postgres/flux. The operator source is the
+upstream release manifest mirrored as a Flux OCI artifact (pushed by the workflow with
+`python -m harness.upstream_manifests mirror`) and pinned by the digest in ci/manifests.lock. The
+database example is pushed to GHCR and signed with a throwaway cosign key (offline: no
+Rekor/Fulcio). Asserts that source-controller fetched exactly the pinned operator digest and runs
+the controller image by digest, that it verified the database signature, that the database
+Kustomization became Ready only through its dependency on the operator, that the CNPG Cluster runs
+3 ready instances and the smoke Job connected with the generated credentials, and that an unsigned
+revision under the same verification policy is rejected.
 
 Requires the kind cluster with Flux installed by .github/workflows/kind-e2e.yml and `cosign` on PATH.
 """
@@ -26,9 +29,11 @@ import yaml
 
 from harness.flux_examples import (
     ARTIFACTS,
+    OPERATOR,
     UNSIGNED_PROBE,
     cosign_public_key_secret,
     load_example_docs,
+    operator_pin,
     render_flux_example,
     render_unsigned_probe,
     source_verification_state,
@@ -102,8 +107,7 @@ def _log_diagnostics() -> None:
         log.error("kubectl %s\n%s%s", " ".join(args), res.stdout, res.stderr)
 
 
-@pytest.mark.usefixtures("pinned_upstream_manifests")
-def test_kind_flux_signed_operator_then_database(tmp_path: Path) -> None:
+def test_kind_flux_digest_pinned_operator_then_signed_database(tmp_path: Path) -> None:
     registry = os.environ.get("MVC_KIND_GHCR_REGISTRY", "ghcr.io/jvishnefske").strip().rstrip("/")
     tag = os.environ.get("MVC_KIND_ARTIFACT_TAG", "kind-local").strip()
     revision = os.environ.get("MVC_KIND_GIT_REV", f"{tag}@sha1:0000000000000000000000000000000000000001").strip()
@@ -158,8 +162,8 @@ def test_kind_flux_signed_operator_then_database(tmp_path: Path) -> None:
 
     try:
         # Flux CLI timeouts exceed the Kustomization timeouts (5m operator, 15m database).
-        _run(["flux", "reconcile", "source", "oci", "cnpg-operator", "--timeout=3m"], timeout=210)
-        _run(["flux", "reconcile", "kustomization", "cnpg-operator", "--timeout=6m"], timeout=390)
+        _run(["flux", "reconcile", "source", "oci", OPERATOR, "--timeout=3m"], timeout=210)
+        _run(["flux", "reconcile", "kustomization", OPERATOR, "--timeout=6m"], timeout=390)
         _run(
             ["flux", "reconcile", "kustomization", "example-db", "--with-source", "--timeout=16m"],
             timeout=1020,
@@ -173,8 +177,22 @@ def test_kind_flux_signed_operator_then_database(tmp_path: Path) -> None:
             applied = _get_json(["-n", "flux-system", "get", "kustomization", name])["status"]
             assert str(applied.get("lastAppliedRevision", "")).endswith(f"@{digest}"), applied
 
+        # The operator is exactly the mirrored release manifest pinned in ci/manifests.lock ...
+        pinned = operator_pin().oci_digest
+        operator_source = _get_json(["-n", "flux-system", "get", "ocirepository", OPERATOR])
+        assert operator_source["spec"]["ref"] == {"digest": pinned}
+        assert str(operator_source["status"]["artifact"]["revision"]).endswith(pinned), operator_source["status"]
+        operator_ks = _get_json(["-n", "flux-system", "get", "kustomization", OPERATOR])
+        assert str(operator_ks["status"].get("lastAppliedRevision", "")).endswith(pinned), operator_ks["status"]
+        # ... and its controller runs the image digest pinned in the Kustomization, not the release's tag.
+        (image_pin,) = operator_ks["spec"]["images"]
+        controller = _get_json(["-n", "cnpg-system", "get", "deployment", "cnpg-controller-manager"])
+        (container,) = controller["spec"]["template"]["spec"]["containers"]
+        assert container["image"] == f"{image_pin['name']}:{image_pin['newTag']}@{image_pin['digest']}"
+        assert controller["status"].get("readyReplicas") == 1, controller["status"]
+
         db_ks = _get_json(["-n", "flux-system", "get", "kustomization", "example-db"])
-        assert db_ks["spec"]["dependsOn"] == [{"name": "cnpg-operator"}]
+        assert db_ks["spec"]["dependsOn"] == [{"name": OPERATOR}]
         ready = next(c for c in db_ks["status"]["conditions"] if c["type"] == "Ready")
         assert ready["status"] == "True", ready
 
