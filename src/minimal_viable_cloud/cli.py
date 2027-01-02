@@ -31,6 +31,7 @@ from minimal_viable_cloud.status import (
     format_cluster_status,
     format_cluster_status_markdown,
     load_probe_file,
+    parse_duration_seconds,
     parse_probe_spec,
 )
 from minimal_viable_cloud.validate import (
@@ -282,10 +283,18 @@ def status_cmd(
         Path | None,
         typer.Option("--probe-file", help="TSV file (`name<TAB>url`) of routes to probe through Istio ingress."),
     ] = None,
+    wait_timeout: Annotated[
+        str,
+        typer.Option(
+            "--wait-timeout",
+            help="Max wait for transiently reconciling or dependency-waiting Flux Kustomizations (e.g. 90s; 0s = snapshot).",
+        ),
+    ] = "0s",
 ) -> None:
     """Discover the live Istio ingress endpoint, workloads, mesh state, Flux status, and HTTP probes."""
     try:
         probe_targets = _resolve_probes(probe, probe_file)
+        flux_wait_s = parse_duration_seconds(wait_timeout)
     except (FileNotFoundError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=2) from exc
@@ -297,6 +306,7 @@ def status_cmd(
         workload_namespaces=workload_namespace,
         analyze=analyze,
         allow_missing_flux=allow_missing_flux,
+        flux_wait_timeout=flux_wait_s,
         probes=probe_targets,
     )
     rendered_md = format_cluster_status_markdown(report, title=title)

@@ -32,7 +32,9 @@ from minimal_viable_cloud.status import (
     extract_workloads,
     format_cluster_status,
     format_cluster_status_markdown,
+    is_flux_transiently_settling,
     load_probe_file,
+    parse_duration_seconds,
     parse_namespace_filter,
     parse_probe_spec,
     run_route_probes,
@@ -620,3 +622,242 @@ def test_github_action_manifest_contract_and_no_script_injection() -> None:
     for step in data["runs"]["steps"]:
         assert "${{ inputs." not in step.get("run", "")
     assert "--no-build" in run_steps[0]["run"]
+    assert '--wait-timeout "$MVC_WAIT_TIMEOUT"' in run_steps[0]["run"]
+
+
+def _ks_item(
+    name: str,
+    *,
+    ready_status: str = "True",
+    reason: str = "ReconciliationSucceeded",
+    message: str = "Applied revision",
+    depends_on: list[str] | None = None,
+    stalled: bool = False,
+) -> dict[str, Any]:
+    conditions: list[dict[str, Any]] = [{"type": "Ready", "status": ready_status, "reason": reason, "message": message}]
+    if stalled:
+        conditions.append({"type": "Stalled", "status": "True", "reason": "InvalidCELExpression"})
+    spec: dict[str, Any] = {}
+    if depends_on is not None:
+        spec["dependsOn"] = [{"name": dep} for dep in depends_on]
+    return {
+        "kind": "Kustomization",
+        "metadata": {"name": name, "namespace": "flux-system"},
+        "spec": spec,
+        "status": {"conditions": conditions},
+    }
+
+
+def test_parse_duration_seconds_valid_and_invalid() -> None:
+    assert parse_duration_seconds("0s") == pytest.approx(0.0)
+    assert parse_duration_seconds("90s") == pytest.approx(90.0)
+    assert parse_duration_seconds("3m") == pytest.approx(180.0)
+    assert parse_duration_seconds("1h") == pytest.approx(3600.0)
+    for bad in ("", "10", "-5s", "1.5m", "abc"):
+        with pytest.raises(ValueError, match="Invalid duration"):
+            parse_duration_seconds(bad)
+
+
+def test_is_flux_transiently_settling_distinguishes_transient_from_real_failures() -> None:
+    # All ready -> no wait needed.
+    assert is_flux_transiently_settling({"items": [_ks_item("mvc-istiod")]}) is False
+
+    # Reconciling Kustomization -> transient.
+    assert (
+        is_flux_transiently_settling(
+            {"items": [_ks_item("mvc-istio-crds", ready_status="Unknown", reason="Progressing")]}
+        )
+        is True
+    )
+
+    # Chained DependencyNotReady waiting on an already-Ready upstream (run 53221742556 scenario).
+    chained = {
+        "items": [
+            _ks_item("mvc-istiod", ready_status="True"),
+            _ks_item("mvc-infra", ready_status="False", reason="DependencyNotReady", depends_on=["mvc-istiod"]),
+            _ks_item("mvc-app", ready_status="False", reason="DependencyNotReady", depends_on=["mvc-infra"]),
+        ]
+    }
+    assert is_flux_transiently_settling(chained) is True
+
+    # Parent reconciling + child DependencyNotReady -> transient.
+    parent_progressing = {
+        "items": [
+            _ks_item("mvc-istiod", ready_status="Unknown", reason="Progressing"),
+            _ks_item("mvc-infra", ready_status="False", reason="DependencyNotReady", depends_on=["mvc-istiod"]),
+        ]
+    }
+    assert is_flux_transiently_settling(parent_progressing) is True
+
+    # Parent genuinely failed -> NOT transient (never mask or wait on a real failure).
+    parent_failed = {
+        "items": [
+            _ks_item("mvc-istiod", ready_status="False", reason="HealthCheckFailed"),
+            _ks_item("mvc-infra", ready_status="False", reason="DependencyNotReady", depends_on=["mvc-istiod"]),
+        ]
+    }
+    assert is_flux_transiently_settling(parent_failed) is False
+
+    # Stalled, missing dependency, empty dependsOn, cycle, or non-ready OCIRepository -> NOT transient.
+    assert (
+        is_flux_transiently_settling(
+            {"items": [_ks_item("a", ready_status="Unknown", reason="Progressing", stalled=True)]}
+        )
+        is False
+    )
+    assert (
+        is_flux_transiently_settling(
+            {"items": [_ks_item("a", ready_status="False", reason="DependencyNotReady", depends_on=["missing"])]}
+        )
+        is False
+    )
+    assert (
+        is_flux_transiently_settling(
+            {"items": [_ks_item("a", ready_status="False", reason="DependencyNotReady", depends_on=[])]}
+        )
+        is False
+    )
+    cyclic = {
+        "items": [
+            _ks_item("a", ready_status="False", reason="DependencyNotReady", depends_on=["b"]),
+            _ks_item("b", ready_status="False", reason="DependencyNotReady", depends_on=["a"]),
+        ]
+    }
+    assert is_flux_transiently_settling(cyclic) is False
+
+    bad_oci = {
+        "items": [
+            {
+                "kind": "OCIRepository",
+                "metadata": {"name": "example-db", "namespace": "flux-system"},
+                "status": {"conditions": [{"type": "Ready", "status": "False", "reason": "VerificationError"}]},
+            }
+        ]
+    }
+    assert is_flux_transiently_settling(bad_oci) is False
+    assert is_flux_transiently_settling({"items": [{"kind": "Kustomization", "metadata": {"name": "bad"}}]}) is False
+
+
+def test_collect_cluster_status_waits_for_transient_flux_and_fails_fast_on_real_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transient_payload = json.dumps(
+        {
+            "items": [
+                _ks_item("mvc-istiod", ready_status="True"),
+                _ks_item("mvc-infra", ready_status="False", reason="DependencyNotReady", depends_on=["mvc-istiod"]),
+            ]
+        }
+    )
+    settled_payload = json.dumps(
+        {
+            "items": [
+                _ks_item("mvc-istiod", ready_status="True"),
+                _ks_item("mvc-infra", ready_status="True"),
+            ]
+        }
+    )
+    real_fail_payload = json.dumps(
+        {
+            "items": [
+                _ks_item("mvc-istiod", ready_status="True"),
+                _ks_item("mvc-infra", ready_status="False", reason="ReconciliationFailed", message="apply failed"),
+            ]
+        }
+    )
+
+    def _run_scenario(flux_responses: list[str], *, timeout_s: float) -> tuple[ClusterStatus, list[float]]:
+        flux_iter = iter(flux_responses)
+        now = [0.0]
+        sleeps: list[float] = []
+
+        def fake_sleep(dt: float) -> None:
+            sleeps.append(dt)
+            now[0] += dt
+
+        monkeypatch.setattr("minimal_viable_cloud.status.time.monotonic", lambda: now[0])
+        monkeypatch.setattr("minimal_viable_cloud.status.time.sleep", fake_sleep)
+
+        def fake_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if "nodes" in cmd:
+                return _proc(_nodes_json())
+            if "svc" in cmd:
+                return _proc(_nodeport_svc_json())
+            if "ocirepository,kustomization" in cmd:
+                return _proc(next(flux_iter))
+            return _proc(json.dumps({"items": []}))
+
+        result = collect_cluster_status(
+            flux_wait_timeout=timeout_s,
+            flux_poll_interval=2.0,
+            runner=fake_runner,
+        )
+        return result, sleeps
+
+    # 1. Transient DependencyNotReady recovers on poll #2 -> ok=True.
+    ok_status, sleeps = _run_scenario([transient_payload, settled_payload], timeout_s=30.0)
+    assert ok_status.ok is True
+    assert sleeps == [2.0]
+
+    # 2. Transitions from DependencyNotReady to a real failure -> stops immediately, ok=False.
+    err_status, sleeps = _run_scenario([transient_payload, real_fail_payload], timeout_s=30.0)
+    assert err_status.ok is False
+    assert sleeps == [2.0]
+    assert any(item.message == "apply failed" for item in err_status.flux)
+
+    # 3. Stuck in DependencyNotReady past timeout -> returns ok=False (never masks stuck state).
+    timeout_status, sleeps = _run_scenario([transient_payload, transient_payload, transient_payload], timeout_s=3.0)
+    assert timeout_status.ok is False
+    assert sleeps == [2.0, 1.0]
+
+    # 4. Real failure on first poll -> 0 sleeps, fails immediately.
+    immediate_status, sleeps = _run_scenario([real_fail_payload], timeout_s=60.0)
+    assert immediate_status.ok is False
+    assert sleeps == []
+
+    # 5. Snapshot mode (timeout=0s) does not wait even for transient state.
+    snap_status, sleeps = _run_scenario([transient_payload], timeout_s=0.0)
+    assert snap_status.ok is False
+    assert sleeps == []
+
+    # 6. Real kubectl error querying Flux surfaces in errors immediately without sleeping.
+    def _flux_error_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "nodes" in cmd:
+            return _proc(_nodes_json())
+        if "svc" in cmd:
+            return _proc(_nodeport_svc_json())
+        if "ocirepository,kustomization" in cmd:
+            return _proc(stderr="forbidden: cannot list kustomizations", returncode=1)
+        return _proc(json.dumps({"items": []}))
+
+    err_sleeps: list[float] = []
+    monkeypatch.setattr("minimal_viable_cloud.status.time.sleep", err_sleeps.append)
+    flux_err_status = collect_cluster_status(
+        flux_wait_timeout=30.0,
+        runner=_flux_error_runner,
+    )
+    assert flux_err_status.ok is False
+    assert any("forbidden" in e for e in flux_err_status.errors)
+    assert err_sleeps == []
+
+
+def test_cli_status_passes_wait_timeout_and_rejects_invalid_duration(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+    ok_status = ClusterStatus(
+        ok=True,
+        nodes=["10.20.0.11"],
+        ingress=extract_ingress_endpoint(json.loads(_nodeport_svc_json()), ready_node_ips=["10.20.0.11"]),
+    )
+
+    def fake_collect(**kwargs: Any) -> ClusterStatus:
+        captured.update(kwargs)
+        return ok_status
+
+    monkeypatch.setattr("minimal_viable_cloud.cli.collect_cluster_status", fake_collect)
+    res = RUNNER.invoke(app, ["status", "--json", "--wait-timeout", "90s"])
+    assert res.exit_code == 0, res.output
+    assert captured["flux_wait_timeout"] == pytest.approx(90.0)
+
+    bad = RUNNER.invoke(app, ["status", "--wait-timeout", "not-a-duration"])
+    assert bad.exit_code == 2
+    assert "Invalid duration" in bad.output

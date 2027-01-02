@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import shutil
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -15,9 +17,13 @@ from pydantic import BaseModel, Field
 
 DEFAULT_INGRESS_NAMESPACE = "mvc"
 DEFAULT_FLUX_NAMESPACE = "flux-system"
+DEFAULT_FLUX_POLL_INTERVAL = 2.0
 INGRESS_LABEL_SELECTOR = "istio=ingressgateway"
 CLOUD_STATUS_MARKER = "<!-- mvc-cloud-status -->"
 DEFAULT_STATUS_TITLE = "MVC Cloud Status"
+
+_DURATION_SECONDS_RE = re.compile(r"^(\d+)([smh])$")
+_DURATION_UNIT_SECONDS = {"s": 1.0, "m": 60.0, "h": 3600.0}
 
 SYSTEM_NAMESPACES = frozenset(
     {
@@ -317,6 +323,112 @@ def extract_flux_statuses(flux_payload: dict[str, Any]) -> list[FluxResourceStat
             )
         )
     return results
+
+
+def parse_duration_seconds(raw: str) -> float:
+    """Parse a non-negative duration string like '0s', '90s', '3m', or '1h' into seconds."""
+    cleaned = raw.strip()
+    match = _DURATION_SECONDS_RE.match(cleaned)
+    if not match:
+        raise ValueError(f"Invalid duration {raw!r}: expected e.g. '0s', '180s', or '3m'")
+    return int(match.group(1)) * _DURATION_UNIT_SECONDS[match.group(2)]
+
+
+def _condition_by_type(item: dict[str, Any], cond_type: str) -> dict[str, Any] | None:
+    conditions = (item.get(_STATUS) or {}).get(_CONDITIONS)
+    if not isinstance(conditions, list):
+        return None
+    for cond in conditions:
+        if isinstance(cond, dict) and cond.get("type") == cond_type:
+            return cond
+    return None
+
+
+def _kustomization_deps(item: dict[str, Any]) -> list[tuple[str, str]]:
+    default_ns = str((item.get(_METADATA) or {}).get(_NAMESPACE) or "")
+    deps: list[tuple[str, str]] = []
+    for entry in (item.get("spec") or {}).get("dependsOn") or []:
+        if isinstance(entry, dict) and entry.get("name"):
+            dep_ns = str(entry.get(_NAMESPACE) or default_ns)
+            deps.append((dep_ns, str(entry["name"])))
+    return deps
+
+
+def _kustomization_transient_state(item: dict[str, Any]) -> str:
+    ready_cond = _condition_by_type(item, "Ready")
+    if ready_cond and ready_cond.get(_STATUS) == "True":
+        return "ready"
+    stalled = _condition_by_type(item, "Stalled")
+    is_stalled = bool(stalled and stalled.get(_STATUS) == "True")
+    if ready_cond and not is_stalled:
+        status = ready_cond.get(_STATUS)
+        reason = str(ready_cond.get("reason") or "")
+        if status == "Unknown" and reason == "Progressing":
+            return "transient"
+        if status == "False" and reason == "DependencyNotReady":
+            return "dependency"
+    return "failed"
+
+
+def _is_transient_kustomization(
+    key: tuple[str, str],
+    by_key: dict[tuple[str, str], dict[str, Any]],
+    visiting: set[tuple[str, str]],
+    memo: dict[tuple[str, str], bool],
+) -> bool:
+    if key in memo:
+        return memo[key]
+    if key in visiting or key not in by_key:
+        return False
+
+    state = _kustomization_transient_state(by_key[key])
+    if state in ("ready", "transient"):
+        memo[key] = True
+        return True
+    if state != "dependency":
+        memo[key] = False
+        return False
+
+    deps = _kustomization_deps(by_key[key])
+    if not deps:
+        memo[key] = False
+        return False
+    visiting.add(key)
+    ok = all(_is_transient_kustomization(dep, by_key, visiting, memo) for dep in deps)
+    visiting.remove(key)
+    memo[key] = ok
+    return ok
+
+
+def is_flux_transiently_settling(flux_payload: dict[str, Any]) -> bool:
+    """Return True only when every non-ready Flux resource is a Kustomization transiently
+    reconciling (`Ready=Unknown/Progressing`) or waiting on a dependency retry
+    (`Ready=False/DependencyNotReady`) whose dependencies exist and are healthy or transient.
+
+    Any real failure (`ReconciliationFailed`, `HealthCheckFailed`, `Stalled`, missing/cyclic
+    dependency, or non-ready `OCIRepository`) returns False immediately so callers do not wait.
+    """
+    items = [item for item in (flux_payload.get(_ITEMS) or []) if isinstance(item, dict)]
+    ks_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in items:
+        if item.get("kind") == "Kustomization":
+            meta = item.get(_METADATA) or {}
+            ks_by_key[(str(meta.get(_NAMESPACE) or ""), str(meta.get("name") or ""))] = item
+
+    has_not_ready = False
+    memo: dict[tuple[str, str], bool] = {}
+    for item in items:
+        ready, _ = _is_ready_condition((item.get(_STATUS) or {}).get(_CONDITIONS))
+        if ready:
+            continue
+        has_not_ready = True
+        if item.get("kind") != "Kustomization":
+            return False
+        meta = item.get(_METADATA) or {}
+        key = (str(meta.get(_NAMESPACE) or ""), str(meta.get("name") or ""))
+        if not _is_transient_kustomization(key, ks_by_key, set(), memo):
+            return False
+    return has_not_ready
 
 
 def parse_namespace_filter(raw_values: list[str] | None) -> list[str]:
@@ -752,6 +864,34 @@ def _discover_ingress_endpoint(
     return ingress
 
 
+def _collect_flux_statuses(
+    *,
+    kubeconfig: Path | None,
+    flux_namespace: str,
+    allow_missing_flux: bool,
+    wait_timeout_s: float,
+    poll_interval_s: float,
+    runner: CommandRunner,
+) -> tuple[list[FluxResourceStatus], str | None]:
+    deadline = time.monotonic() + max(wait_timeout_s, 0.0)
+    while True:
+        flux_data, flux_err = _run_kubectl_json(
+            ["get", "ocirepository,kustomization", "-n", flux_namespace],
+            kubeconfig=kubeconfig,
+            runner=runner,
+        )
+        if flux_err or flux_data is None:
+            reported = flux_err if flux_err and not (allow_missing_flux or _is_missing_crd_error(flux_err)) else None
+            return [], reported
+        flux_items = extract_flux_statuses(flux_data)
+        if wait_timeout_s <= 0.0 or not is_flux_transiently_settling(flux_data):
+            return flux_items, None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return flux_items, None
+        time.sleep(min(poll_interval_s, remaining))
+
+
 def collect_cluster_status(
     *,
     kubeconfig: Path | None = None,
@@ -760,6 +900,8 @@ def collect_cluster_status(
     workload_namespaces: list[str] | None = None,
     analyze: bool = False,
     allow_missing_flux: bool = False,
+    flux_wait_timeout: float = 0.0,
+    flux_poll_interval: float = DEFAULT_FLUX_POLL_INTERVAL,
     probes: list[ProbeTarget] | None = None,
     probe_timeout: float = 10.0,
     runner: CommandRunner | None = None,
@@ -782,14 +924,16 @@ def collect_cluster_status(
         errors=errors,
     )
 
-    flux_data, flux_err = _run_kubectl_json(
-        ["get", "ocirepository,kustomization", "-n", flux_namespace],
+    flux_items, flux_err = _collect_flux_statuses(
         kubeconfig=kubeconfig,
+        flux_namespace=flux_namespace,
+        allow_missing_flux=allow_missing_flux,
+        wait_timeout_s=flux_wait_timeout,
+        poll_interval_s=flux_poll_interval,
         runner=exec_runner,
     )
-    if flux_err and not (allow_missing_flux or _is_missing_crd_error(flux_err)):
+    if flux_err:
         errors.append(flux_err)
-    flux_items = extract_flux_statuses(flux_data) if flux_data else []
 
     ns_filter = parse_namespace_filter(workload_namespaces)
     workloads = _collect_workloads(

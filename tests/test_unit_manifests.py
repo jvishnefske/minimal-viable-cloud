@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from harness.config import IAC_DIR, MANIFESTS_DIR
+from minimal_viable_cloud.status import parse_duration_seconds
 
 pytestmark = [
     pytest.mark.unit,
@@ -104,9 +105,15 @@ def test_flux_app_depends_on_infra() -> None:
     for ks in infra_ks.values():
         assert ks["spec"]["wait"] is True
         assert ks["spec"]["sourceRef"] == {"kind": "OCIRepository", "name": "mvc-infra"}
+        # Above Flux's 60s minimum and decoupled from the 30s --requeue-dependency retry so
+        # periodic Ready=Unknown windows do not trigger cascading DependencyNotReady dips.
+        assert parse_duration_seconds(ks["spec"]["interval"]) >= 60.0
+        assert parse_duration_seconds(ks["spec"]["retryInterval"]) >= 30.0
     assert [ks["spec"]["path"] for ks in infra_ks.values()] == ["./istio-crds", "./istiod", "./platform"]
     app = kustomizations("app")["mvc-app"]
     assert app["spec"]["dependsOn"] == [{"name": "mvc-infra"}]
+    assert parse_duration_seconds(app["spec"]["interval"]) >= 60.0
+    assert parse_duration_seconds(app["spec"]["retryInterval"]) >= 30.0
 
 
 def _deployment_env(docs: list[dict[str, Any]], name: str) -> dict[str, str]:
