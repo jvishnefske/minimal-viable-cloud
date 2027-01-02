@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 import yaml
 
-from harness.config import APP_OCI_IMAGES, MANIFESTS_DIR
+from harness.config import APP_OCI_IMAGES, MANIFESTS_DIR, REPO_ROOT
 from harness.kind_ci import (
     MESH_APPS,
     assert_istio_version_synced,
@@ -233,3 +233,15 @@ def test_infra_workloads_opt_out_of_ambient_and_ha_outlier_detection_valid() -> 
             od = doc["spec"]["trafficPolicy"]["outlierDetection"]
             if "consecutiveLocalOriginFailures" in od:
                 assert od.get("splitExternalLocalOriginErrors") is True
+
+
+def test_mirror_workflow_has_no_repo_wide_concurrency_group() -> None:
+    wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "mirror-images.yml").read_text(encoding="utf-8"))
+    # PyYAML 1.1 loads unquoted `on:` as boolean True.
+    triggers = wf.get("on", wf.get(True))
+    assert "schedule" in triggers
+    assert "skip-mirror" in triggers["workflow_call"]["inputs"]
+    assert "concurrency" not in wf
+    mirror_job = wf["jobs"]["mirror"]
+    assert "concurrency" not in mirror_job
+    assert any(step.get("if") == "${{ inputs.skip-mirror == true }}" for step in mirror_job["steps"])
