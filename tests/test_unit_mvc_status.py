@@ -715,7 +715,9 @@ def test_is_flux_transiently_settling_distinguishes_transient_from_real_failures
     assert is_flux_transiently_settling({"items": [{"kind": "Kustomization", "metadata": {"name": "bad"}}]}) is False
 
 
-def test_collect_cluster_status_waits_for_transient_flux_and_fails_fast_on_real_error() -> None:
+def test_collect_cluster_status_waits_for_transient_flux_and_fails_fast_on_real_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     transient_payload = json.dumps(
         {
             "items": [
@@ -750,6 +752,9 @@ def test_collect_cluster_status_waits_for_transient_flux_and_fails_fast_on_real_
             sleeps.append(dt)
             now[0] += dt
 
+        monkeypatch.setattr("minimal_viable_cloud.status.time.monotonic", lambda: now[0])
+        monkeypatch.setattr("minimal_viable_cloud.status.time.sleep", fake_sleep)
+
         def fake_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
             if "nodes" in cmd:
                 return _proc(_nodes_json())
@@ -763,8 +768,6 @@ def test_collect_cluster_status_waits_for_transient_flux_and_fails_fast_on_real_
             flux_wait_timeout=timeout_s,
             flux_poll_interval=2.0,
             runner=fake_runner,
-            monotonic=lambda: now[0],
-            sleep=fake_sleep,
         )
         return result, sleeps
 
@@ -805,10 +808,10 @@ def test_collect_cluster_status_waits_for_transient_flux_and_fails_fast_on_real_
         return _proc(json.dumps({"items": []}))
 
     err_sleeps: list[float] = []
+    monkeypatch.setattr("minimal_viable_cloud.status.time.sleep", err_sleeps.append)
     flux_err_status = collect_cluster_status(
         flux_wait_timeout=30.0,
         runner=_flux_error_runner,
-        sleep=err_sleeps.append,
     )
     assert flux_err_status.ok is False
     assert any("forbidden" in e for e in flux_err_status.errors)

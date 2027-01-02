@@ -354,6 +354,22 @@ def _kustomization_deps(item: dict[str, Any]) -> list[tuple[str, str]]:
     return deps
 
 
+def _kustomization_transient_state(item: dict[str, Any]) -> str:
+    ready_cond = _condition_by_type(item, "Ready")
+    if ready_cond and ready_cond.get(_STATUS) == "True":
+        return "ready"
+    stalled = _condition_by_type(item, "Stalled")
+    is_stalled = bool(stalled and stalled.get(_STATUS) == "True")
+    if ready_cond and not is_stalled:
+        status = ready_cond.get(_STATUS)
+        reason = str(ready_cond.get("reason") or "")
+        if status == "Unknown" and reason == "Progressing":
+            return "transient"
+        if status == "False" and reason == "DependencyNotReady":
+            return "dependency"
+    return "failed"
+
+
 def _is_transient_kustomization(
     key: tuple[str, str],
     by_key: dict[tuple[str, str], dict[str, Any]],
@@ -365,36 +381,23 @@ def _is_transient_kustomization(
     if key in visiting or key not in by_key:
         return False
 
-    item = by_key[key]
-    ready_cond = _condition_by_type(item, "Ready")
-    if ready_cond and ready_cond.get(_STATUS) == "True":
+    state = _kustomization_transient_state(by_key[key])
+    if state in ("ready", "transient"):
         memo[key] = True
         return True
-
-    stalled = _condition_by_type(item, "Stalled")
-    if stalled and stalled.get(_STATUS) == "True":
+    if state != "dependency":
         memo[key] = False
         return False
 
-    status = ready_cond.get(_STATUS) if ready_cond else None
-    reason = str(ready_cond.get("reason") or "") if ready_cond else ""
-    if status == "Unknown" and reason == "Progressing":
-        memo[key] = True
-        return True
-
-    if status == "False" and reason == "DependencyNotReady":
-        deps = _kustomization_deps(item)
-        if not deps:
-            memo[key] = False
-            return False
-        visiting.add(key)
-        ok = all(_is_transient_kustomization(dep, by_key, visiting, memo) for dep in deps)
-        visiting.remove(key)
-        memo[key] = ok
-        return ok
-
-    memo[key] = False
-    return False
+    deps = _kustomization_deps(by_key[key])
+    if not deps:
+        memo[key] = False
+        return False
+    visiting.add(key)
+    ok = all(_is_transient_kustomization(dep, by_key, visiting, memo) for dep in deps)
+    visiting.remove(key)
+    memo[key] = ok
+    return ok
 
 
 def is_flux_transiently_settling(flux_payload: dict[str, Any]) -> bool:
@@ -865,11 +868,8 @@ def _collect_flux_statuses(
     wait_timeout_s: float,
     poll_interval_s: float,
     runner: CommandRunner,
-    monotonic: Callable[[], float],
-    sleep: Callable[[float], None],
-    errors: list[str],
-) -> list[FluxResourceStatus]:
-    deadline = monotonic() + max(wait_timeout_s, 0.0)
+) -> tuple[list[FluxResourceStatus], str | None]:
+    deadline = time.monotonic() + max(wait_timeout_s, 0.0)
     while True:
         flux_data, flux_err = _run_kubectl_json(
             ["get", "ocirepository,kustomization", "-n", flux_namespace],
@@ -877,16 +877,15 @@ def _collect_flux_statuses(
             runner=runner,
         )
         if flux_err or flux_data is None:
-            if flux_err and not (allow_missing_flux or _is_missing_crd_error(flux_err)):
-                errors.append(flux_err)
-            return []
+            reported = flux_err if flux_err and not (allow_missing_flux or _is_missing_crd_error(flux_err)) else None
+            return [], reported
         flux_items = extract_flux_statuses(flux_data)
         if wait_timeout_s <= 0.0 or not is_flux_transiently_settling(flux_data):
-            return flux_items
-        remaining = deadline - monotonic()
+            return flux_items, None
+        remaining = deadline - time.monotonic()
         if remaining <= 0.0:
-            return flux_items
-        sleep(min(poll_interval_s, remaining))
+            return flux_items, None
+        time.sleep(min(poll_interval_s, remaining))
 
 
 def collect_cluster_status(
@@ -903,8 +902,6 @@ def collect_cluster_status(
     probe_timeout: float = 10.0,
     runner: CommandRunner | None = None,
     istioctl_bin: str | None = None,
-    monotonic: Callable[[], float] = time.monotonic,
-    sleep: Callable[[float], None] = time.sleep,
 ) -> ClusterStatus:
     """Query the live Kubernetes cluster for nodes, ingress, workloads, mesh, Flux, and HTTP probes."""
     exec_runner = subprocess.run if runner is None else runner
@@ -923,17 +920,16 @@ def collect_cluster_status(
         errors=errors,
     )
 
-    flux_items = _collect_flux_statuses(
+    flux_items, flux_err = _collect_flux_statuses(
         kubeconfig=kubeconfig,
         flux_namespace=flux_namespace,
         allow_missing_flux=allow_missing_flux,
         wait_timeout_s=flux_wait_timeout,
         poll_interval_s=flux_poll_interval,
         runner=exec_runner,
-        monotonic=monotonic,
-        sleep=sleep,
-        errors=errors,
     )
+    if flux_err:
+        errors.append(flux_err)
 
     ns_filter = parse_namespace_filter(workload_namespaces)
     workloads = _collect_workloads(
