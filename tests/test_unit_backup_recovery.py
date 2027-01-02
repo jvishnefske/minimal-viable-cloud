@@ -16,7 +16,8 @@ from harness.config import MANIFESTS_DIR, REPO_ROOT
 KUBECTL = shutil.which("kubectl")
 NIX_INSTANTIATE = shutil.which("nix-instantiate")
 
-pytestmark = [pytest.mark.unit]
+# The CRD schemas come from the CNPG release manifest pinned in ci/manifests.lock.
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("pinned_upstream_manifests")]
 
 EXAMPLE = "examples/cnpg-postgres"
 DIGEST_REF = re.compile(r"@sha256:[0-9a-f]{64}$")

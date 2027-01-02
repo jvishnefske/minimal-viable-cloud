@@ -102,6 +102,7 @@ def _log_diagnostics() -> None:
         log.error("kubectl %s\n%s%s", " ".join(args), res.stdout, res.stderr)
 
 
+@pytest.mark.usefixtures("pinned_upstream_manifests")
 def test_kind_flux_signed_operator_then_database(tmp_path: Path) -> None:
     registry = os.environ.get("MVC_KIND_GHCR_REGISTRY", "ghcr.io/jvishnefske").strip().rstrip("/")
     tag = os.environ.get("MVC_KIND_ARTIFACT_TAG", "kind-local").strip()

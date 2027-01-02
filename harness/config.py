@@ -25,6 +25,8 @@ BUNDLE_K3S_DIR = BUNDLE_DIR / "k3s"
 BUNDLE_SNAPS_DIR = BUNDLE_DIR / "snaps"
 BUNDLE_OCI_DIR = BUNDLE_DIR / "oci-images"
 BUNDLE_MANIFESTS_DIR = BUNDLE_DIR / "manifests"
+# Release manifests pinned in ci/manifests.lock, for offline checkouts (harness/upstream_manifests.py).
+BUNDLE_UPSTREAM_MANIFESTS_DIR = BUNDLE_DIR / "upstream-manifests"
 BUNDLE_SSH_DIR = BUNDLE_DIR / "ssh"
 BUNDLE_BIN_DIR = BUNDLE_DIR / "bin"
 BUNDLE_TF_PLUGINS_DIR = BUNDLE_DIR / "terraform-plugins"

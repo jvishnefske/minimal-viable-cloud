@@ -6,7 +6,7 @@ two Flux OCI artifacts, reconciled in order, each accepted only with a valid cos
 
 | Flux object (`flux-system`) | Artifact content | Gate |
 |---|---|---|
-| `OCIRepository` + `Kustomization` `cnpg-operator` | `kubectl kustomize manifests/examples/cnpg-postgres/operator` (vendored CNPG 1.31.0 release, digest-pinned controller) | `wait: true`: CRDs Established, controller and webhook rolled out (5m timeout) |
+| `OCIRepository` + `Kustomization` `cnpg-operator` | `kubectl kustomize manifests/examples/cnpg-postgres/operator` (CNPG 1.31.0 release manifest pinned by sha256 in `ci/manifests.lock`, digest-pinned controller) | `wait: true`: CRDs Established, controller and webhook rolled out (5m timeout) |
 | `OCIRepository` + `Kustomization` `example-db` | `kubectl kustomize manifests/examples/cnpg-postgres/cluster` (namespace, 3-instance `Cluster`, psql smoke Job) | `dependsOn: cnpg-operator`; healthy when the `Cluster` `Ready` condition is `True` (CEL `healthCheckExprs`, 15m timeout). The one-shot smoke Job is not part of the gate |
 
 Both sources set `spec.verify` (`provider: cosign`, `secretRef: mvc-examples-cosign`). With a
@@ -20,6 +20,7 @@ against an airgapped registry. A revision that is unsigned, or signed by another
 registry=ghcr.io/<owner>
 cosign generate-key-pair                       # keep cosign.key offline; commit nothing
 cosign signing-config create --out signing-config.json   # no tlog/Fulcio: key-only, airgap-safe
+python -m harness.upstream_manifests fetch    # the pinned CNPG release manifest the operator artifact renders
 publish() {  # <repo suffix> <cnpg-postgres subdir> <tag>
   out=$(mktemp -d)
   kubectl kustomize "manifests/examples/cnpg-postgres/$2" > "$out/all.yaml"
@@ -50,7 +51,7 @@ Rotate by adding the new public key to the Secret before signing with it, then r
 
 For an airgapped cluster, push the same artifacts and signatures to the in-cluster registry and
 stage the CNPG controller and `ghcr.io/cloudnative-pg/postgresql` images (both digest-pinned in the
-vendored manifests) in the airgap bundle: this example is not part of `mvc-infra`, so the default
+example's manifests) in the airgap bundle: this example is not part of `mvc-infra`, so the default
 bundle does not carry them.
 
 ## Verification

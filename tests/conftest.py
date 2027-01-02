@@ -1,13 +1,15 @@
-"""Shared pytest fixtures: reusable session-scoped Proxmox VE + Ceph harness."""
+"""Shared pytest fixtures: pinned upstream manifests and the session-scoped Proxmox VE + Ceph harness."""
 
 from __future__ import annotations
 
 from collections.abc import Generator
+from pathlib import Path
 
 import pytest
 
 from harness.config import OUTPUT_DIR
 from harness.proxmox import ProxmoxHarness
+from harness.upstream_manifests import ensure_all
 
 
 @pytest.fixture(scope="session")
@@ -23,3 +25,13 @@ def proxmox_harness() -> Generator[ProxmoxHarness, None, None]:
         yield harness
     finally:
         harness.stop()
+
+
+@pytest.fixture(scope="session")
+def pinned_upstream_manifests() -> list[Path]:
+    """The release manifests pinned in ci/manifests.lock, present and sha256-verified.
+
+    CI fetches them before pytest, so this only checks them there; in a fresh local checkout it
+    downloads them once (and refuses any that do not match the pinned sha256).
+    """
+    return ensure_all()
