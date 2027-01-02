@@ -521,9 +521,13 @@ def _build_controller_workload(item: dict[str, Any], ns_pods: list[dict[str, Any
     ns = str(meta.get(_NAMESPACE) or "")
     name = str(meta.get("name") or "")
     kind = str(item.get("kind") or "Deployment")
-    raw_replicas = spec.get("replicas")
-    desired = int(raw_replicas) if isinstance(raw_replicas, int) else 1
-    ready_replicas = int(status.get("readyReplicas") or 0)
+    if kind == "DaemonSet":
+        desired = int(status.get("desiredNumberScheduled") or 0)
+        ready_replicas = int(status.get("numberReady") or 0)
+    else:
+        raw_replicas = spec.get("replicas")
+        desired = int(raw_replicas) if isinstance(raw_replicas, int) else 1
+        ready_replicas = int(status.get("readyReplicas") or 0)
     ready = ready_replicas >= desired
 
     match_labels = (spec.get("selector") or {}).get("matchLabels") or {}
@@ -801,7 +805,7 @@ def _collect_workloads(
     errors: list[str],
 ) -> list[WorkloadStatus]:
     ctrl_data, ctrl_err = _run_kubectl_json(
-        ["get", "deployments,statefulsets", "-A"],
+        ["get", "deployments,statefulsets,daemonsets", "-A"],
         kubeconfig=kubeconfig,
         runner=runner,
     )

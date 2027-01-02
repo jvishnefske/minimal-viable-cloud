@@ -419,7 +419,9 @@ def test_built_wheel_contains_templates_and_loads_via_importlib_from_temp_cwd(tm
         "minimal_viable_cloud/cli.py",
         "minimal_viable_cloud/doctor.py",
         "minimal_viable_cloud/bootstrap.py",
+        "minimal_viable_cloud/upstream_manifests.py",
         "minimal_viable_cloud/templates/__init__.py",
+        "minimal_viable_cloud/templates/ci/manifests.lock",
         "minimal_viable_cloud/templates/iac/butane/fedora-coreos.bu.tftpl",
         "minimal_viable_cloud/templates/iac/cloud-init/ubuntu-core.yaml.tftpl",
         "minimal_viable_cloud/templates/iac/gitops/flux-infra.yaml.tftpl",
@@ -450,9 +452,13 @@ def test_built_wheel_contains_templates_and_loads_via_importlib_from_temp_cwd(tm
         "from importlib import resources; "
         "from pathlib import Path; "
         "from minimal_viable_cloud.bootstrap import init_cluster; "
+        "from minimal_viable_cloud.upstream_manifests import load_manifest_lock; "
         "root = resources.files('minimal_viable_cloud.templates'); "
+        "assert root.joinpath('ci/manifests.lock').is_file(); "
         "assert root.joinpath('manifests/overlays/fedora-coreos-ha/kustomization.yaml').is_file(); "
         "assert root.joinpath('iac/gitops/flux-infra.yaml.tftpl').is_file(); "
+        "pins = load_manifest_lock(); "
+        "assert {'cnpg_operator', 'gateway_api'} <= set(pins); "
         "cfg = init_cluster(Path('demo-ha'), servers=3, os_choice='fedora-coreos'); "
         "assert cfg.os_variant == 'fedora-coreos-ha'; "
         "assert Path('demo-ha/manifests/infra/namespace.yaml').is_file(); "

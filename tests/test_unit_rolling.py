@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from harness.rolling import (
     HA_LB_SCRIPT,
@@ -164,6 +165,31 @@ def test_ha_lb_script_is_valid_python_with_reactive_endpoints() -> None:
 
 
 @pytest.mark.unit
+def test_ha_lb_events_stream_delivers_each_snapshot_without_more_state_changes() -> None:
+    """A quiet LB (no backend transitions) must still deliver its current snapshot line.
+
+    An unframed (Connection: close) body makes requests' iter_lines block on a 512-byte read, so a
+    snapshot shorter than that never arrives while the backends stay stable.
+    """
+    ns: dict[str, object] = {"__name__": "mvc_ha_lb"}
+    with patch.dict("os.environ", {"LB_BACKENDS": "10.20.0.11,10.20.0.12,10.20.0.13"}):
+        exec(compile(HA_LB_SCRIPT, "mvc-ha-lb.py", "exec"), ns)  # noqa: S102 - our own embedded script
+    srv = ns["ThreadedTCPServer"](("127.0.0.1", 0), ns["LBHandler"])  # type: ignore[operator]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        port = srv.server_address[1]
+        with requests.get(f"http://127.0.0.1:{port}/_lb/events", stream=True, timeout=(2, 3)) as resp:
+            first = next(resp.iter_lines(decode_unicode=True))
+        assert set(json.loads(first)["backends"]) == {"10.20.0.11", "10.20.0.12", "10.20.0.13"}
+    finally:
+        ns["stop_event"].set()  # type: ignore[attr-defined]
+        with ns["state_cond"]:  # type: ignore[attr-defined]
+            ns["state_cond"].notify_all()  # type: ignore[attr-defined]
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.unit
 def test_build_and_save_rolling_audit(tmp_path: Path) -> None:
     samples = [
         RequestSample(100.0, "step1_baseline", 200, 30.0, "10.20.0.11", None),
@@ -185,6 +211,7 @@ def test_build_and_save_rolling_audit(tmp_path: Path) -> None:
     assert stats["errors"] == 2
     assert stats["error_types"] == {"http_502": 1, "io_timeout": 1}
     assert stats["error_burst_duration_s"] == 1.5
+    assert stats["error_examples"] == ["1x -: bad gateway", "1x -: Read timed out"]
 
     audit = build_rolling_audit(samples, events)
     assert set(audit["phases"].keys()) == {"step1_baseline", "step2_host1_off"}

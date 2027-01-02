@@ -424,6 +424,13 @@ def preview_cmd(
         Path | None,
         typer.Option("--tools-dir", help="Directory for caching pinned kind/istioctl/kubectl binaries."),
     ] = None,
+    load_image: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--load-image",
+            help="Image in the local Docker daemon to load into the kind cluster (repeatable/comma-separated).",
+        ),
+    ] = None,
 ) -> None:
     """Spin up an ephemeral kind+Istio cluster, deploy manifests, and report live Cloud Status."""
     try:
@@ -437,6 +444,7 @@ def preview_cmd(
             keep_cluster=keep_cluster,
             cluster_name=cluster_name,
             tools_dir=tools_dir,
+            load_images=load_image,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         report = ClusterStatus(ok=False, errors=[str(exc)])

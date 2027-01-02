@@ -76,7 +76,7 @@ flowchart TD
 MVC ships and tests this topology in [iac/terraform/modules/fedora_coreos/main.tf](../iac/terraform/modules/fedora_coreos/main.tf) (`node_count = 3`), [manifests/overlays/fedora-coreos-ha/kustomization.yaml](../manifests/overlays/fedora-coreos-ha/kustomization.yaml), and [tests/test_rolling_poweroff.py](../tests/test_rolling_poweroff.py):
 
 - **Control plane:** 3 Fedora CoreOS nodes running `k3s server --cluster-init` (node 1) and `k3s server --server https://<node1>:6443` (nodes 2 & 3) with embedded etcd (`quorum = 2/3`).
-- **Workloads & Ingress:** `manifests/overlays/fedora-coreos-ha/` sets `replicas: 3` with hard pod anti-affinity (`kubernetes.io/hostname`) on `time-server`, `time-interval-server`, and `mvc-ingressgateway` (NodePort `30080` with `externalTrafficPolicy: Local`), plus `PodDisruptionBudget` (`minAvailable: 1`) and Istio retries + outlier detection ([ha-resilience.yaml](../manifests/overlays/fedora-coreos-ha/ha-resilience.yaml)).
+- **Workloads & Ingress:** `manifests/overlays/fedora-coreos-ha/` sets `replicas: 3` with hard pod anti-affinity (`kubernetes.io/hostname`) on `time-server` and `time-interval-server`, plus `PodDisruptionBudget` (`minAvailable: 1`) and Istio retries + outlier detection ([ha-resilience.yaml](../manifests/overlays/fedora-coreos-ha/ha-resilience.yaml)). The shared `mvc-ingressgateway` in [manifests/infra/istio-gateway.yaml](../manifests/infra/istio-gateway.yaml) is a DaemonSet (one pod per node) behind NodePort `30080` / health `30021` with `externalTrafficPolicy: Local`, so every node passes the LB health check on any node count.
 - **What fails and what survives (verified design in `tests/test_rolling_poweroff.py`):**
   - **1 server hard power-off (2/3 remaining):** Full etcd quorum holds; API stays read/write; external LB drops the dead NodePort backend; Istio retries and outlier detection eject dead endpoints in ~1 s; traffic keeps flowing.
   - **2 servers hard power-off (1/3 remaining):** Embedded etcd loses write quorum (no scheduling, no API writes, no Flux applies), **but** the surviving node's local `mvc-ingressgateway`, `time-interval-server`, and `time-server` pods continue serving existing data-plane requests until the powered-off nodes return and quorum recovers.
@@ -133,7 +133,7 @@ The local harness address plan lives in [harness/network.toml](../harness/networ
 | `10250/TCP` | Control plane ↔ All nodes | Kubelet API (logs, exec, metrics) |
 | `8472/UDP` | All nodes ↔ All nodes | k3s Flannel VXLAN pod overlay network |
 | `15012/TCP`, `15017/TCP` | All nodes → `istiod` | Istio xDS config (ztunnel, waypoint, gateway) & gateway injector webhook |
-| `30080/TCP`, `30021/TCP` | External LB → Nodes | `mvc-ingressgateway` NodePort HTTP/2 & `/healthz/ready` (`fedora-coreos-ha`) |
+| `30080/TCP`, `30021/TCP` | External LB → Nodes | `mvc-ingressgateway` NodePort HTTP/2 & `/healthz/ready` (DaemonSet: every node has a local gateway) |
 | `30300/TCP`, `30320/TCP` | Operators → Nodes (internal) | Grafana & Tempo NodePorts (observability) |
 | `5000/TCP` (or `443/TCP`) | All nodes → OCI registry | Flux `OCIRepository` pulls & container image pulls |
 | `8090/TCP` (HTTPS) | Provisioning nodes → Airgap server | Offline bootstrap downloads (k3s binary, images) in airgapped runs |

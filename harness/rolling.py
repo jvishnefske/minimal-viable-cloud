@@ -153,6 +153,9 @@ HA_LB_SCRIPT = textwrap.dedent(
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.send_header("Cache-Control", "no-cache")
+            # Chunked framing: one chunk per snapshot line, so the client yields each line as it
+            # arrives (an unframed body blocks requests' iter_lines until 512 bytes accumulate).
+            self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Connection", "close")
             self.end_headers()
             seen = -1
@@ -163,7 +166,7 @@ HA_LB_SCRIPT = textwrap.dedent(
                             state_cond.wait()
                         seen = state_version
                         line = status_snapshot_bytes() + b"\\n"
-                    self.wfile.write(line)
+                    self.wfile.write(b"%x\\r\\n%s\\r\\n" % (len(line), line))
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
@@ -475,6 +478,11 @@ def summarize_samples(samples: list[RequestSample]) -> dict[str, Any]:
             "p99": round(percentile(latencies, 99), 2),
         },
         "error_burst_duration_s": round(error_burst_s, 3),
+        # Which LB backend returned each error and what it said (e.g. Envoy vs LB 503), top 5.
+        "error_examples": [
+            f"{n}x {backend or '-'}: {err}"
+            for (backend, err), n in Counter((s.backend, (s.error or "")[:100]) for s in err_samples).most_common(5)
+        ],
     }
 
 

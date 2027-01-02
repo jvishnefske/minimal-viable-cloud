@@ -11,7 +11,7 @@ import urllib.request
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 import pytest
 import yaml
@@ -23,6 +23,7 @@ from scripts.prepare_airgap_bundle import UPSTREAM_MANIFESTS_SUBDIR, build_manif
 pytestmark = pytest.mark.unit
 
 CNPG_URL = "https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v1.31.0/cnpg-1.31.0.yaml"
+GATEWAY_API_URL = "https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.0/standard-install.yaml"
 PAYLOAD = b"apiVersion: v1\nkind: Namespace\nmetadata:\n  name: demo\n"
 GIT = shutil.which("git")
 
@@ -31,8 +32,8 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _pin(data: bytes = PAYLOAD, **overrides: str) -> um.ManifestPin:
-    fields = {
+def _pin(data: bytes = PAYLOAD, **overrides: str | None) -> um.ManifestPin:
+    fields: dict[str, Any] = {
         "key": "demo",
         "repo": "example/demo",
         "tag": "v1.2.3",
@@ -80,16 +81,26 @@ def _leftovers(directory: Path) -> list[str]:
 # --- the committed lock file ---------------------------------------------------------------
 
 
-def test_repo_lock_pins_cnpg_release_by_exact_url_and_sha256() -> None:
+def test_repo_lock_pins_cnpg_and_gateway_api_by_exact_url_and_sha256() -> None:
     pins = um.load_manifest_lock()
     cnpg = pins["cnpg_operator"]
     assert cnpg.url == CNPG_URL
     assert cnpg.sha256 == "8c21ba315125dc9b32f7c7e91dd25afd417b13865d5d4b1fd924b3387a404520"
     assert cnpg.dest() == REPO_ROOT / "manifests/examples/cnpg-postgres/operator/cnpg-1.31.0.yaml"
 
+    gw = pins["gateway_api"]
+    assert gw.url == GATEWAY_API_URL
+    assert gw.sha256 == "a557172e8348f758479e9ee4000bbbb4b4aa48302a6b73461823ea5349bad56d"
+    assert gw.directory is None
+    assert gw.cache_name == "gateway-api-v1.6.0-standard-install.yaml"
+    with pytest.raises(ValueError, match="no repository destination dir"):
+        gw.dest()
+
 
 def test_repo_lock_matches_the_kustomizations_that_render_each_asset() -> None:
-    for pin in um.load_manifest_lock().values():
+    dir_pins = [pin for pin in um.load_manifest_lock().values() if pin.directory is not None]
+    assert dir_pins
+    for pin in dir_pins:
         kust = yaml.safe_load((pin.dest().parent / "kustomization.yaml").read_text(encoding="utf-8"))
         assert pin.asset in kust["resources"], (pin.key, kust["resources"])
     cnpg = um.load_manifest_lock()["cnpg_operator"]
@@ -103,6 +114,8 @@ def test_repo_lock_matches_the_kustomizations_that_render_each_asset() -> None:
 @pytest.mark.skipif(GIT is None or not (REPO_ROOT / ".git").exists(), reason="needs a git checkout")
 def test_fetched_assets_are_gitignored_and_never_tracked() -> None:
     for pin in um.load_manifest_lock().values():
+        if pin.directory is None:
+            continue
         rel = pin.dest().relative_to(REPO_ROOT).as_posix()
         ignored = subprocess.run([str(GIT), "check-ignore", "-q", "--no-index", rel], cwd=REPO_ROOT, check=False)
         assert ignored.returncode == 0, f"{rel} is not gitignored"
@@ -162,7 +175,12 @@ def test_lock_rejects_malformed_fields(field: str, value: str) -> None:
         ('[manifests."Bad Name"]\n', "name must match"),
         ("[manifests.demo\n", "not valid TOML"),
         ("[manifests.demo]\nrepo = 3\n", "manifests.demo.repo"),
-        ('[manifests.demo]\nrepo = "example/demo"\ntag = "v1"\nasset = "a.yaml"\nsha256 = "' + "0" * 64 + '"\n', "dir"),
+        (
+            '[manifests.demo]\nrepo = "example/demo"\ntag = "v1"\nasset = "a.yaml"\nsha256 = "'
+            + "0" * 64
+            + '"\ndir = 3\n',
+            "dir",
+        ),
     ],
 )
 def test_lock_rejects_malformed_documents(text: str, message: str) -> None:
@@ -170,10 +188,31 @@ def test_lock_rejects_malformed_documents(text: str, message: str) -> None:
         um.loads_manifest_lock(text)
 
 
-def test_lock_rejects_two_entries_for_one_destination() -> None:
+def test_lock_allows_omitted_dir_for_cache_only_pins(tmp_path: Path) -> None:
+    text = (
+        '[manifests.gateway_api]\nrepo = "example/demo"\ntag = "v1.6.0"\n'
+        f'asset = "standard-install.yaml"\nsha256 = "{_sha(PAYLOAD)}"\n'
+    )
+    (pin,) = um.loads_manifest_lock(text).values()
+    assert pin.directory is None
+    assert pin.cache_name == "gateway-api-v1.6.0-standard-install.yaml"
+    cache = tmp_path / "cache"
+    assert pin.target(root=tmp_path / "repo", cache_dir=cache) == cache / pin.cache_name
+    fetched = um.fetch_manifest(pin, root=tmp_path / "repo", cache_dir=cache, opener=FakeOpener(PAYLOAD))
+    assert fetched == cache / pin.cache_name
+    assert fetched.read_bytes() == PAYLOAD
+
+
+def test_lock_rejects_two_entries_for_one_destination_or_asset() -> None:
     text = _lock_text() + _lock_text().replace("[manifests.demo]", "[manifests.again]")
     with pytest.raises(ValueError, match="already pinned by another entry"):
         um.loads_manifest_lock(text)
+
+    same_asset = _lock_text() + _lock_text(dir="manifests/examples/other").replace(
+        "[manifests.demo]", "[manifests.two]"
+    )
+    with pytest.raises(ValueError, match="already pinned by another entry"):
+        um.loads_manifest_lock(same_asset)
 
 
 # --- fetch and verify ----------------------------------------------------------------------
@@ -255,6 +294,47 @@ def test_ensure_all_fetches_every_pin_in_a_lock(tmp_path: Path) -> None:
     assert path.read_bytes() == PAYLOAD
 
 
+def test_resolve_manifest_covers_override_bundle_cache_and_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin = _pin(directory=None)
+    cache = tmp_path / "cache"
+    monkeypatch.delenv("MVC_BUNDLE_DIR", raising=False)
+
+    # 1. Explicit override: missing file fails cleanly, tampered fails with ChecksumMismatchError, valid succeeds.
+    with pytest.raises(FileNotFoundError):
+        um.resolve_manifest(pin, override_path=tmp_path / "missing.yaml", cache_dir=cache, opener=_no_network)
+    bad_override = tmp_path / "bad.yaml"
+    bad_override.write_bytes(b"wrong\n")
+    with pytest.raises(um.ChecksumMismatchError):
+        um.resolve_manifest(pin, override_path=bad_override, cache_dir=cache, opener=_no_network)
+    good_override = tmp_path / "good.yaml"
+    good_override.write_bytes(PAYLOAD)
+    assert um.resolve_manifest(pin, override_path=good_override, cache_dir=cache, opener=_no_network) == good_override
+
+    # 2. Opportunistic airgap bundle via $MVC_BUNDLE_DIR/upstream-manifests (no network).
+    bundle = tmp_path / "bundle"
+    upstream = bundle / UPSTREAM_MANIFESTS_SUBDIR
+    upstream.mkdir(parents=True)
+    monkeypatch.setenv("MVC_BUNDLE_DIR", str(bundle))
+    (upstream / pin.asset).write_bytes(b"corrupted\n")
+    with pytest.raises(um.ChecksumMismatchError):
+        um.resolve_manifest(pin, cache_dir=cache, opener=_no_network)
+    (upstream / pin.asset).write_bytes(PAYLOAD)
+    cached = um.resolve_manifest(pin, cache_dir=cache, opener=_no_network)
+    assert cached == cache / pin.cache_name
+    assert cached.read_bytes() == PAYLOAD
+
+    # 3. Cache hit skips both bundle and network; missing asset in $MVC_BUNDLE_DIR falls back to opener.
+    (upstream / pin.asset).unlink()
+    assert um.resolve_manifest(pin, cache_dir=cache, opener=_no_network) == cached
+    fresh_cache = tmp_path / "fresh-cache"
+    opener = FakeOpener(PAYLOAD)
+    downloaded = um.resolve_manifest(pin, cache_dir=fresh_cache, opener=opener)
+    assert downloaded == fresh_cache / pin.cache_name
+    assert opener.urls == [pin.url]
+
+
 # --- transport -----------------------------------------------------------------------------
 
 
@@ -275,7 +355,7 @@ def test_https_open_uses_https_only_redirects_and_a_timeout(monkeypatch: pytest.
         seen["handlers"] = [type(h) for h in handlers]
         return Recorder()
 
-    monkeypatch.setattr(um.urllib.request, "build_opener", build_opener)
+    monkeypatch.setattr(urllib.request, "build_opener", build_opener)
     with um._https_open(CNPG_URL) as resp:
         assert resp.read() == PAYLOAD
     assert seen == {
@@ -304,17 +384,35 @@ def test_redirects_to_plain_http_are_refused() -> None:
 # --- CLI -----------------------------------------------------------------------------------
 
 
-def _cli(tmp_path: Path, *args: str, opener: Callable[[str], AbstractContextManager[IO[bytes]]] = _no_network) -> int:
+def _cli(
+    tmp_path: Path,
+    *args: str,
+    opener: Callable[[str], AbstractContextManager[IO[bytes]]] = _no_network,
+    lock_text: str | None = None,
+) -> int:
     lock = tmp_path / "manifests.lock"
     if not lock.exists():
-        lock.write_text(_lock_text(), encoding="utf-8")
-    return um.main(list(args), lock=lock, root=tmp_path / "root", bundle_dir=tmp_path / "bundle", opener=opener)
+        lock.write_text(_lock_text() if lock_text is None else lock_text, encoding="utf-8")
+    return um.main(
+        list(args),
+        lock=lock,
+        root=tmp_path / "root",
+        bundle_dir=tmp_path / "bundle",
+        cache_dir=tmp_path / "cache",
+        opener=opener,
+    )
 
 
 def test_cli_verify_fetch_verify_round_trip(tmp_path: Path) -> None:
-    assert _cli(tmp_path, "verify") == 1
-    assert _cli(tmp_path, "fetch", "demo", opener=FakeOpener(PAYLOAD)) == 0
+    cache_only = (
+        f'\n[manifests.cached]\nrepo = "example/other"\ntag = "v2.0.0"\n'
+        f'asset = "other.yaml"\nsha256 = "{_sha(PAYLOAD)}"\n'
+    )
+    lock_text = _lock_text() + cache_only
+    assert _cli(tmp_path, "verify", lock_text=lock_text) == 1
+    assert _cli(tmp_path, "fetch", "demo", "cached", opener=FakeOpener(PAYLOAD)) == 0
     assert _cli(tmp_path, "verify") == 0
+    assert (tmp_path / "cache" / "cached-v2.0.0-other.yaml").read_bytes() == PAYLOAD
 
 
 def test_cli_fetch_reports_mismatch_as_failure(tmp_path: Path) -> None:

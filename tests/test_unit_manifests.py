@@ -40,7 +40,7 @@ def test_infra_has_istio_logging_metrics_tracing_and_otel() -> None:
     assert tel["spec"]["accessLogging"][0]["providers"][0]["name"] == "envoy"
     assert tel["spec"]["metrics"][0]["providers"][0]["name"] == "prometheus"
     assert tel["spec"]["tracing"][0]["providers"][0]["name"] == "otel-tempo"
-    names = {d["metadata"]["name"] for d in _by_kind(docs, "Deployment")}
+    names = {d["metadata"]["name"] for d in _by_kind(docs, "Deployment") + _by_kind(docs, "DaemonSet")}
     assert names == INFRA_NAMES
     assert _by_kind(docs, "Namespace")
     assert _by_kind(docs, "Gateway")
@@ -73,6 +73,22 @@ def test_app_overlays_contain_no_infra(overlay: str) -> None:
     deployed = {d["metadata"]["name"] for d in _by_kind(docs, "Deployment")}
     assert {"time-server", "time-interval-server", "time-interval-client"} <= deployed
     assert not deployed & INFRA_NAMES
+    assert not _by_kind(docs, "DaemonSet")
+
+
+def test_ingress_gateway_runs_one_local_pod_per_node() -> None:
+    """externalTrafficPolicy: Local needs a ready gateway on every node, whatever the node count."""
+    docs = _render("infra")
+    assert not [d for d in _by_kind(docs, "Deployment") if d["metadata"]["name"] == "mvc-ingressgateway"]
+    (ds,) = [d for d in _by_kind(docs, "DaemonSet") if d["metadata"]["name"] == "mvc-ingressgateway"]
+    pod = ds["spec"]["template"]["spec"]
+    assert "nodeSelector" not in pod
+    assert "affinity" not in pod
+    labels = ds["spec"]["template"]["metadata"]["labels"]
+    (svc,) = [s for s in _by_kind(docs, "Service") if s["metadata"]["name"] == "mvc-ingressgateway"]
+    assert svc["spec"]["externalTrafficPolicy"] == "Local"
+    assert all(labels.get(k) == v for k, v in svc["spec"]["selector"].items())
+    assert {p["nodePort"] for p in svc["spec"]["ports"]} == {30080, 30021}
 
 
 def test_flux_app_depends_on_infra() -> None:

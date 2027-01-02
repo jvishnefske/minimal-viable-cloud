@@ -305,7 +305,7 @@ def extract_manifest_images(manifests_dir: Path, *, pinned_istio_tag: str | None
     return sorted(images)
 
 
-def prepare_flux_and_istio_manifests(manifests_dir: Path) -> list[str]:
+def prepare_flux_and_istio_manifests(manifests_dir: Path, *, upstream_dir: Path | None = None) -> list[str]:
     """Export Flux and Istio installation manifests and return all required container image refs."""
     cfg, _ = _harness()
     manifests_dir.mkdir(parents=True, exist_ok=True)
@@ -316,7 +316,7 @@ def prepare_flux_and_istio_manifests(manifests_dir: Path) -> list[str]:
     def _istio_install(raw: str) -> str:
         # USB k3s auto-deploy: one file with namespace + Istio and Gateway API CRDs, then istiod/CNI/ztunnel.
         crds, rest = infra.split_istio_manifest(raw, pinned_tag=pinned_tag)
-        return yaml.safe_dump_all([*crds, *infra.gateway_api_crds(), *rest], sort_keys=False)
+        return yaml.safe_dump_all([*crds, *infra.gateway_api_crds(source_dir=upstream_dir), *rest], sort_keys=False)
 
     exports = (
         (
@@ -472,8 +472,9 @@ def _prepare_bundle(bundle_dir: Path, *, skip_pve: bool, rebuild_nixos: bool) ->
     if base_snap and base_snap != "core26":
         download_snap_with_assertions(base_snap, "latest/stable", snaps_dir)
 
-    infra_images = prepare_flux_and_istio_manifests(bundle_dir / "manifests")
-    prepare_upstream_manifests(bundle_dir / UPSTREAM_MANIFESTS_SUBDIR)
+    upstream_dir = bundle_dir / UPSTREAM_MANIFESTS_SUBDIR
+    prepare_upstream_manifests(upstream_dir)
+    infra_images = prepare_flux_and_istio_manifests(bundle_dir / "manifests", upstream_dir=upstream_dir)
     all_remote_images = sorted(set(cfg.APP_OCI_IMAGES) | set(infra_images) | set(mk8s_images))
     for ref in all_remote_images:
         skopeo_pull_tar(ref, oci_dir)
