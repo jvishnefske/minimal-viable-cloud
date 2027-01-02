@@ -58,6 +58,10 @@ inputs:
     description: "Max wait timeout per workload rollout during `preview` (e.g. `180s`)."
     required: false
     default: "180s"
+  load-images:
+    description: "Comma- or newline-separated images in the runner's Docker daemon to load into the `preview` kind cluster (for images built earlier in the same job)."
+    required: false
+    default: ""
   keep-cluster:
     description: "Leave the ephemeral `kind` cluster running after `preview` so later steps can hit ingress."
     required: false
@@ -139,6 +143,7 @@ runs:
         MVC_INCLUDE_OBSERVABILITY: ${{ inputs.include-observability }}
         MVC_WAIT_TIMEOUT: ${{ inputs.wait-timeout }}
         MVC_KEEP_CLUSTER: ${{ inputs.keep-cluster }}
+        MVC_LOAD_IMAGES: ${{ inputs.load-images }}
         MVC_CLUSTER_NAME: ${{ inputs.cluster-name }}
         MVC_COMMENT_TITLE: ${{ inputs.comment-title }}
         MVC_WRITE_SUMMARY: ${{ inputs.write-summary }}
@@ -209,6 +214,9 @@ runs:
             fi
             if [ "$MVC_KEEP_CLUSTER" = "true" ]; then
               args+=(--keep-cluster)
+            fi
+            if [ -n "$MVC_LOAD_IMAGES" ]; then
+              args+=(--load-image "$MVC_LOAD_IMAGES")
             fi
             ;;
           *)

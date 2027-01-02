@@ -48,6 +48,7 @@ jobs:
           comment-on-pr: auto
           # Optional: set keep-cluster: "true" if later steps hit ingress,
           # or fail-on-error: "false" for visibility when workloads need out-of-band secrets.
+          # load-images: my-service:preview loads an image built earlier in this job into the kind cluster.
 ```
 
 You can also run `command: status` against an existing cluster or `command: validate` for offline-only checks — both emit Markdown summaries, sticky PR comments, and structured JSON/ingress outputs.
