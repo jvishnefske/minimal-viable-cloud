@@ -8,8 +8,10 @@ locals {
   primary    = var.nodes[0]
   # The last node is the API endpoint callers use (it survives the rolling power-off test).
   survivor = var.nodes[local.node_count - 1]
+  # --disable=gateway-api-crd: k3s >= 1.37 bundles Gateway API CRDs (and a VAP rejecting
+  # older ones); Flux installs the version Istio is tested against (mvc-istio-crds).
   k3s_args = join(" ", concat(
-    ["--write-kubeconfig-mode=644", "--disable=traefik", "--disable=servicelb", "--tls-san=127.0.0.1"],
+    ["--write-kubeconfig-mode=644", "--disable=traefik", "--disable=servicelb", "--disable=gateway-api-crd", "--tls-san=127.0.0.1"],
     [for n in var.nodes : "--tls-san=${n.ip}"],
   ))
   # "vm_id ip k3s-exec-args" per node, consumed in order by the bootstrap loop below.
