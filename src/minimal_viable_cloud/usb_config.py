@@ -454,6 +454,8 @@ def render_k3s_config(cfg: UsbBootConfig, *, token_path: str = "/persist/secrets
             "disable:",
             '  - "traefik"',
             '  - "servicelb"',
+            # k3s >= 1.37 bundles Gateway API CRDs; Flux installs them (mvc-istio-crds).
+            '  - "gateway-api-crd"',
             "tls-san:",
             '  - "127.0.0.1"',
             f"  - {json.dumps(cfg.hostname)}",

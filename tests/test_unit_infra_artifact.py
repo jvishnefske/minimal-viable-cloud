@@ -273,3 +273,16 @@ def test_real_istioctl_render_is_ambient_complete_and_pinned(
     assert images == {f"docker.io/istio/{n}:{PINNED_TAG}" for n in ("pilot", "install-cni", "ztunnel")}
     cni_volumes = workloads[("DaemonSet", "istio-cni-node")]["spec"]["template"]["spec"]["volumes"]
     assert cni_conf_dir in {v["hostPath"]["path"] for v in cni_volumes if "hostPath" in v}
+
+
+def test_every_k3s_config_leaves_gateway_api_crds_to_flux() -> None:
+    """k3s >= 1.37 installs Gateway API CRDs itself, plus a VAP that rejects the version
+    mvc-istio-crds ships; every k3s server config must disable that bundled chart."""
+    from minimal_viable_cloud import usb_config
+
+    fcos = (IAC_DIR / "terraform" / "modules" / "fedora_coreos" / "main.tf").read_text(encoding="utf-8")
+    assert '"--disable=gateway-api-crd"' in fcos
+    nixos = (IAC_DIR / "nixos" / "k3s-server.nix").read_text(encoding="utf-8")
+    assert '"gateway-api-crd"' in nixos.split("disable = [", 1)[1].split("]", 1)[0]
+    usb = yaml.safe_load(usb_config.render_k3s_config(usb_config.parse_mvc_env(usb_config.DEFAULT_MVC_ENV)))
+    assert "gateway-api-crd" in usb["disable"]

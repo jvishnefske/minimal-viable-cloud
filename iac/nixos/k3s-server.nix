@@ -104,7 +104,8 @@ in
       role = "server";
       clusterInit = me == init;
       serverAddr = lib.mkIf (me != init) "https://${servers.${init}}:6443";
-      disable = [ "traefik" "servicelb" ];
+      # gateway-api-crd: k3s >= 1.37 bundles Gateway API CRDs; Flux installs them (mvc-istio-crds).
+      disable = [ "traefik" "servicelb" "gateway-api-crd" ];
       extraFlags = [
         "--advertise-address=${config.mvc.lanIP}"
         "--write-kubeconfig-mode=0640"
