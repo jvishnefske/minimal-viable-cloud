@@ -27,9 +27,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-    concurrency:
-      group: mirror-images
-      cancel-in-progress: false
     steps:
       - name: Skip mirror on fork pull request
         if: ${{ inputs.skip-mirror == true }}
